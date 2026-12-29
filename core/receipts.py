@@ -56,7 +56,11 @@ def visible_class(lines):
                 "僅自己",
             ),
         ),
-        ("friends", ("friends", "好友", "朋友")),
+        (
+            "followers",
+            ("followers", "your followers", "粉丝", "粉絲", "关注者", "追蹤者"),
+        ),
+        ("friends", ("friends", "好友", "朋友", "互关好友")),
         ("everyone", ("everyone", "public", "所有人", "公开", "公開")),
     ):
         if set(names) & tags:
@@ -126,7 +130,7 @@ def read(page, handle):
           const t=box.innerText||'';
           if (t.length>4700 || /^Posts\s+\d+\s*$/im.test(t))break;
           text=t;
-          if(/^(Everyone|Only me|Only you|Friends|Public|所有人|公开|仅自己|只有我|朋友|好友)\s*$/im.test(text) &&
+          if(/^(Everyone|Only me|Only you|Friends|Followers|Your followers|Public|所有人|公开|仅自己|只有我|朋友|好友|粉丝|粉絲|关注者|追蹤者)\s*$/im.test(text) &&
             /^\d{1,2}:\d{2}(:\d{2})?\s*$/m.test(text)) break;
         }
         rows.push([idOf(a),text,desc]);
@@ -242,18 +246,24 @@ def inspect(page, handle, seconds, check=lambda: None, vid=""):
 
 
 def broader(status, requested):
-    rank = {"only_you": 0, "friends": 1, "everyone": 2}
+    rank = {"only_you": 0, "friends": 1, "followers": 2, "everyone": 3}
     return status in rank and requested in rank and rank[status] > rank[requested]
 
 
 def describe(status, requested=None):
     if broader(status, requested):
-        audience = {"everyone": "所有人", "friends": "好友", "only_you": "仅自己"}
+        audience = {
+            "everyone": "所有人",
+            "followers": "粉丝",
+            "friends": "好友",
+            "only_you": "仅自己",
+        }
         return f"请立即检查。设置为{audience[requested]}，Studio 显示{audience[status]}可见。"
     return {
         "review": "TikTok 正在审核，审核期间可见范围可能暂时变化。",
         "everyone": "Studio 显示所有人可见。",
         "only_you": "Studio 显示仅自己可见。",
         "friends": "Studio 显示好友可见。",
+        "followers": "Studio 显示粉丝可见。",
         "removed": "Studio 已标记为移除。请查看平台通知。",
     }.get(status, "Studio 已收录作品，最终状态以平台为准。")

@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import planner
 import settings
 import storage
 from queue_store import EDITABLE, LABELS, Desk, StudioError, digest, require
@@ -37,6 +38,8 @@ MIME = {
 ACTIONS = {
     "edit",
     "assign",
+    "distribute",
+    "cancelPlan",
     "forget",
     "login",
     "studio",
@@ -60,6 +63,7 @@ def preflight(desk, ids):
         )
         snapshot = desk.snapshot()
     rows = {j["id"]: j for j in snapshot["jobs"]}
+    accounts = {a["id"]: a for a in snapshot["accounts"]}
     checks = {}
     seen = set()
     for j in items:
@@ -68,6 +72,8 @@ def preflight(desk, ids):
             why = "请选择发布账号"
         elif j["visibility"] not in LABELS:
             why = "请选择可见范围"
+        elif planner.problem(j, accounts.get(j["account"], {})):
+            why = planner.problem(j, accounts.get(j["account"], {}))
         elif (
             j["account"] in rows[j["id"]]["blocked"]
             or (j["account"], j["hash"]) in seen
@@ -117,6 +123,14 @@ class WebServer(ThreadingHTTPServer):
                 super().server_close()
             self.session.close()
             raise
+
+    def service_actions(self):
+        if not self.closing and not self.desk.busy:
+            try:
+                self.desk.tick()
+            except OSError:
+                # Keep the UI reachable even on a full disk. No automatic resubmit.
+                self.desk.state("无法保存任务，请检查剩余存储空间。")
 
     def server_close(self):
         if self.session.stream.closed:

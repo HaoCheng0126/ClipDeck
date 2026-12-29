@@ -221,7 +221,8 @@ def test_late_music_check_and_nonblocking_caption(studio):
     assert studio.evaluate("window.cleared && !postCount")
 
 
-def test_unfinished_check_never_clicks(studio):
+def test_unfinished_check_never_clicks(studio, monkeypatch):
+    monkeypatch.setattr(prompts, "CHECK_SECONDS", 0.22)
     studio.set_content(
         EDITOR
         + '<div data-e2e="music_check"><div role="progressbar" aria-valuenow="82"></div></div>'
@@ -459,3 +460,59 @@ def test_status_check_with_plain_modal_defers_then_confirms(studio):
     assert "确认提交" in wait(studio, 3, reporter(events))
     assert studio.evaluate("[postCount,clicks]") == [0, 1]
     assert [info["mode"] for _, info in events if info] == ["wait", "auto"]
+
+
+def test_new_check_on_final_review_waits_then_submits_once(studio):
+    studio.set_content(
+        EDITOR
+        + """<div id="late">Checks in progress</div>
+       <script>setTimeout(()=>document.querySelector("#late").remove(),780);
+       document.querySelector("[data-e2e=post_video_button]").addEventListener("click",()=>{
+         document.querySelector('#status').innerText='Video published';
+       });</script>"""
+    )
+    events = []
+    actual = []
+
+    def guard():
+        pass
+
+    guard.reconfirm = lambda: actual.append("identity")
+
+    def commit():
+        assert not studio.locator("#late").count()
+        assert studio.evaluate("postCount") == 0
+        actual.append("commit")
+
+    result = form._post_video(
+        studio,
+        studio.main_frame,
+        JOB,
+        guard,
+        commit,
+        seconds=2,
+        progress=reporter(events),
+    )
+    assert "确认提交" in result
+    assert actual == ["identity", "commit"]
+    assert studio.evaluate("postCount") == 1
+    assert events[0][1]["mode"] == "wait"
+
+
+def test_changes_during_restarted_check_require_review(studio):
+    studio.set_content(
+        EDITOR
+        + """<div id="late">Checks in progress</div>
+      <script>setTimeout(()=>{document.querySelector('#late').remove();
+      document.querySelector('[role=combobox]').innerText="Everyone";},730)</script>"""
+    )
+    with pytest.raises(form.StudioError, match="可见范围已变化"):
+        form._post_video(
+            studio,
+            studio.main_frame,
+            JOB,
+            lambda: None,
+            lambda: pytest.fail("commit before validation"),
+            seconds=2,
+        )
+    assert studio.evaluate("postCount") == 0

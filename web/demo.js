@@ -7,11 +7,20 @@ function exampleWorkspace() {
     ["train", "落日列车.mp4", "下班路上，和落日坐同一班车。", 8, 447000],
   ];
   const accounts = [
-    { id: "demo-a", handle: "coast.studio" },
-    { id: "demo-b", handle: "slow.day" },
+    {
+      id: "demo-a",
+      handle: "coast.studio",
+      audiences: ["everyone", "friends", "only_you"],
+    },
+    {
+      id: "demo-b",
+      handle: "slow.day",
+      audiences: ["followers", "friends", "only_you"],
+    },
   ];
   const jobs = sources.map(([asset, name, caption, duration, size], i) => ({
     id: "demo-" + i,
+    sourceId: "demo-" + i,
     asset,
     name,
     caption,
@@ -44,7 +53,17 @@ function demoEdit(model, req) {
     items = ids.map((id) => model.jobs.find((j) => j.id === id));
   if (req.op === "remove")
     model.jobs = model.jobs.filter((j) => !ids.includes(j.id));
-  else if (["edit", "assign"].includes(req.op)) {
+  else if (req.op === "distribute") {
+    model.jobs = model.jobs.flatMap((j) =>
+      ids.includes(j.id)
+        ? req.targets.map((a, i) => ({
+            ...j,
+            ...a,
+            id: i ? j.id + "-copy-" + i + "-" + model.revision : j.id,
+          }))
+        : [j],
+    );
+  } else if (["edit", "assign"].includes(req.op)) {
     items.forEach((j, i) =>
       Object.assign(j, req.rows ? req.rows[i] : req.changes),
     );
@@ -65,6 +84,13 @@ async function demoRun(model, ids, display) {
   for (const j of items) {
     if (model.stopping) break;
     model.active = j.id;
+    if (j.publishAt || (items.indexOf(j) > 0 && j.interval)) {
+      model.message = "模拟等待计划时间和间隔，演练将快进";
+      model.stageTime = Date.now() / 1000;
+      display();
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      if (model.stopping) break;
+    }
     for (const [status, msg, mode] of [
       ["working", "模拟核对账号"],
       ["working", "模拟上传视频"],

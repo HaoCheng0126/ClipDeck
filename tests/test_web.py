@@ -4,14 +4,13 @@ import base64
 import io
 import json
 import struct
-import threading
 from http.client import HTTPConnection
 from pathlib import Path
 
 import browser
 import pytest
 import storage
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import expect
 from queue_store import Desk, StudioError, uid
 from server import ROOT, WebServer, preflight
 
@@ -34,19 +33,6 @@ def bundle(name="片段 & 样片.mp4", asset="sea", **fields):
 def upload(desk, *args, **kwargs):
     data = bundle(*args, **kwargs)
     return storage.stream_media(desk, io.BytesIO(data), len(data))
-
-
-@pytest.fixture()
-def service(tmp_path):
-    server = WebServer(tmp_path, 0)
-    worker = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
-    worker.start()
-    try:
-        yield server
-    finally:
-        server.shutdown()
-        server.server_close()
-        worker.join(3)
 
 
 def call(server, path="/api/state", payload=None, *, headers=None, method=None):
@@ -273,33 +259,6 @@ def test_preserve_explicit_confirmation_on_interruption(tmp_path, monkeypatch):
     d.worker.join(5)
     assert j["status"] == "submitted"
     assert Desk(tmp_path, lambda _: None).jobs[0]["status"] == "submitted"
-
-
-@pytest.fixture()
-def ui(service):
-    errors = []
-    with sync_playwright() as pw:
-        b = pw.chromium.launch(channel="chrome", headless=True)
-        page = b.new_page(
-            viewport={"width": 1200, "height": 780},
-            service_workers="block",
-            reduced_motion="reduce",
-        )
-        page.set_default_timeout(7500)
-        page.on("pageerror", lambda e: errors.append(str(e)))
-        page.route(
-            "**/*",
-            lambda r: (
-                r.continue_()
-                if r.request.url.startswith(service.origin + "/")
-                else r.abort()
-            ),
-        )
-        page.goto(service.origin + "/")
-        expect(page.locator("[data-act=demo]").first).to_be_visible()
-        yield page
-        b.close()
-    assert not errors
 
 
 def test_empty_first_run_and_demo_isolation(service, ui):

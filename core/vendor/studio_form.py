@@ -20,7 +20,8 @@ X = tomllib.loads(
 )
 LABELS = {
     "everyone": ["Everyone", "Public", "所有人", "公开", "公開"],
-    "friends": ["Friends", "好友", "朋友"],
+    "followers": ["Followers", "Your followers", "粉丝", "粉絲", "关注者", "追蹤者"],
+    "friends": ["Friends", "好友", "朋友", "互关好友", "互相關注的朋友"],
     "only_you": [
         "Only you",
         "Only me",
@@ -395,7 +396,7 @@ def _visibility_box(frame):
         "[data-e2e='video_visibility_container'] [class*='Select__trigger']",
         "[data-e2e='video_visibility_container'] [class*='select-trigger']",
         '[data-e2e="video_visibility"]',
-        "button[role='combobox']:text-matches('^(Everyone|Friends|Only you|Public|所有人|好友|仅自己)$','i')",
+        "button[role='combobox']:text-matches('^(Everyone|Followers|Friends|Only you|Public|所有人|粉丝|好友|仅自己)$','i')",
     )
 
 
@@ -422,22 +423,61 @@ def _set_visibility(page, frame, visibility, check, progress=None):
     _ensure_clickable(page, dropdown, check, progress)
     dropdown.click(timeout=5000)
 
+    current = {k for k in LABELS if _matches(dropdown, k)}
+    seen = set()
+
     def choose():
         options = frame.locator(
             "[role=option], [class*='select-item-option'], [role=menuitemradio]"
         )
+        available = {}
+        disabled = set()
         for i in range(options.count()):
             option = options.nth(i)
-            if option.is_visible() and _matches(option, visibility):
-                return option
+            if not option.is_visible():
+                continue
+            for key in LABELS:
+                if _matches(option, key):
+                    if (
+                        option.is_disabled()
+                        or option.get_attribute("aria-disabled") == "true"
+                    ):
+                        disabled.add(key)
+                    else:
+                        available[key] = option
+        seen.clear()
+        seen.update((set(available) | current) - disabled)
+        if visibility in disabled:
+            return None
+        if visibility in available:
+            return available[visibility]
         for label in LABELS[visibility]:
-            options = frame.get_by_text(label, exact=True)
-            if options.count() == 1 and options.is_visible():
-                return options
+            matches = frame.get_by_text(label, exact=True)
+            if (
+                matches.count() == 1
+                and matches.is_visible()
+                and matches.is_enabled()
+                and not matches.locator(
+                    "xpath=ancestor-or-self::*[@aria-disabled='true' or @disabled]"
+                ).count()
+            ):
+                return matches
 
-    option = _wait(
-        page, check, choose, 8, "这个账号未提供选中的可见范围，请调整后重试。"
-    )
+    try:
+        option = _wait(
+            page, check, choose, 8, "这个账号未提供选中的可见范围，请调整后重试。"
+        )
+    except StudioError as exc:
+        if "only_you" in seen and hasattr(progress, "audiences"):
+            progress.audiences(seen)
+        raise PauseBatch(str(exc)) from exc
+    if (
+        len(seen) >= 2
+        and "only_you" in seen
+        and visibility in seen
+        and hasattr(progress, "audiences")
+    ):
+        progress.audiences(seen)
     option.scroll_into_view_if_needed(timeout=5000)
     option.click(timeout=5000)
     _wait(
@@ -471,7 +511,9 @@ def _ready(frame):
 
 def _review_form(frame, job):
     if frame.locator('input[type="radio"][value="schedule"]:checked').count():
-        raise StudioError("页面选择了定时发布，本工具只支持立即发布，已停止。")
+        raise StudioError(
+            "Studio 页面切换到了平台定时发布。为避免与本机计划冲突，已停止。"
+        )
     # Some Studio builds remove the file input after upload. If kept, check it again.
     files = frame.locator("input[type=file]").evaluate_all(
         "els=>els.flatMap(el=>Array.from(el.files).filter(f=>f.type.startsWith('video/')).map(f=>f.name))"
@@ -493,30 +535,47 @@ def _review_form(frame, job):
 
 def _prepare_post(page, frame, job, check, progress=None):
     """Validate the editor without submitting anything, including in live diagnostics."""
-    post_btn = _wait(
-        page,
-        check,
-        lambda: _ready(frame),
-        180,
-        "发布按钮不可用，请检查 TikTok 的页面提示。",
-    )
-    post_btn.scroll_into_view_if_needed(timeout=6000)
-    was_blocked = _ensure_clickable(page, post_btn, check, progress)
-    if _guard_overlay(page, frame, check, progress) or was_blocked:
-        if hasattr(check, "reconfirm"):
-            check.reconfirm()
+    deadline = None
+    while True:
+        post_btn = _wait(
+            page,
+            check,
+            lambda: _ready(frame),
+            180,
+            "发布按钮不可用，请检查 TikTok 的页面提示。",
+        )
+        post_btn.scroll_into_view_if_needed(timeout=6000)
+        was_blocked = _ensure_clickable(page, post_btn, check, progress)
+        if _guard_overlay(page, frame, check, progress) or was_blocked:
+            if hasattr(check, "reconfirm"):
+                check.reconfirm()
+            check()
+            if not _ready(frame) or not _enabled(post_btn):
+                raise PauseBatch("弹窗关闭后发布按钮已变化，未点击发布。")
+        _review_form(frame, job)
+        if _checking(frame):
+            # Studio can start a second pass only when the post button scrolls
+            # into view. This loop contains no real click or submission intent.
+            if deadline is None:
+                deadline = time.monotonic() + prompts.CHECK_SECONDS
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PauseBatch(
+                    "TikTok 的发布前检查尚未完成，未点击发布。请查看 Studio。"
+                )
+            _wait_checks(page, frame, check, progress, seconds=remaining)
+            _guard_overlay(page, frame, check, progress)
+            if hasattr(check, "reconfirm"):
+                check.reconfirm()
+            if progress:
+                progress("检查已结束，正在重新核对视频、文案和可见范围")
+            continue
         check()
-        if not _ready(frame) or not _enabled(post_btn):
-            raise PauseBatch("弹窗关闭后发布按钮已变化，未点击发布。")
-    _review_form(frame, job)
-    if _checking(frame):
-        raise PauseBatch("TikTok 又开始了发布前检查，未点击发布。请查看 Studio。")
-    check()
-    if _has_receipt(frame, job) or (
-        frame != page.main_frame and _has_receipt(page, job)
-    ):
-        raise StudioError("网页存在旧的提交提示，请重试。")
-    return post_btn
+        if _has_receipt(frame, job) or (
+            frame != page.main_frame and _has_receipt(page, job)
+        ):
+            raise StudioError("网页存在旧的提交提示，请重试。")
+        return post_btn
 
 
 UPLOAD_PATHS = ("/tiktokstudio/upload", "/creator-center/upload")

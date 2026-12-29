@@ -87,6 +87,7 @@ def windows(build, cache):
         "core/browser.py",
         "core/studio_prompts.py",
         "core/queue_store.py",
+        "core/planner.py",
         "core/receipts.py",
         "core/server.py",
         "core/settings.py",
@@ -117,6 +118,7 @@ def copy_web(dest):
         "index.html",
         "app.js",
         "demo.js",
+        "plans.js",
         "app.css",
         "assets/logo.svg",
         *(

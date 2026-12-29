@@ -118,6 +118,30 @@ def visit(page, url, timeout=40000):
         raise PageLoadError(f"TikTok 页面打开失败（{cause}），请检查网络连接。") from e
 
 
+def profile_audiences(tab, handle):
+    """Only after authenticating the owner. Read a single boolean, never account JSON."""
+    if not isinstance(tab.url, str) or not trusted(tab.url):
+        return None
+    try:
+        private = tab.evaluate(
+            """expected => {
+            try {
+                const data=JSON.parse(document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__')?.textContent || '{}');
+                const user=data?.__DEFAULT_SCOPE__?.['webapp.user-detail']?.userInfo?.user;
+                if (user?.uniqueId?.toLowerCase() === expected && typeof user?.privateAccount === 'boolean')
+                    return user.privateAccount;
+            } catch {}
+            return null;
+        }""",
+            handle,
+        )
+    except Error:
+        return None
+    if type(private) is bool:
+        return ["followers" if private else "everyone", "friends", "only_you"]
+    return None
+
+
 def login(profile, expected, check, notify, studio=False):
     with chrome(profile) as ctx:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
@@ -147,6 +171,13 @@ def login(profile, expected, check, notify, studio=False):
                             raise StudioError(
                                 f"检测到 @{handle}，与 @{expected} 不一致。请移除后重新添加。"
                             )
+                        if hasattr(notify, "audiences"):
+                            options = profile_audiences(tab, handle)
+                            if not options:
+                                notify("正在核对账号和可见范围")
+                                options = confirm_owner(ctx, handle, check, notify)
+                            if options:
+                                notify.audiences(options)
                         return handle
             try:
                 ctx.pages[-1].wait_for_timeout(800)
@@ -209,6 +240,7 @@ def confirm_owner(ctx, handle, check, progress=None):
         )
         if actual != handle:
             raise StudioError(f"检测到 @{actual}，分配目标为 @{handle}，已拦截。")
+        return profile_audiences(tab, handle)
     finally:
         if not tab.is_closed():
             tab.close()
@@ -261,6 +293,44 @@ def find_receipt(profile, job, step, check):
         return row
 
 
+# A submitted post often appears as "Under review" before Studio shows its
+# audience. A known ID is safe to re-read. Never revisit the upload page here.
+REVIEW_DELAYS = (8, 15, 25, 45, 60)
+
+
+def follow_review(ctx, job, step, check):
+    handle, vid = job["handle"], job["postId"]
+    if not receipts.canonical(handle, vid):
+        raise StudioError("没有可核对的作品链接，请在 Studio 查看。")
+    result = {"postId": vid, "postStatus": job["postStatus"]}
+    for delay in REVIEW_DELAYS:
+        check()
+        step("已收到作品回执，正在等待 Studio 更新可见范围。只核对结果，不会重发。")
+        deadline = time.monotonic() + delay
+        while time.monotonic() < deadline:
+            check()
+            if not ctx.pages:
+                raise StudioError("核对窗口已关闭，未继续发布。")
+            tab = ctx.pages[0]
+            focus_if_requested(check, tab)
+            tab.wait_for_timeout(
+                min(400, max(1, int(1000 * (deadline - time.monotonic()))))
+            )
+        check()
+        step("正在核对 Studio 中同一条作品的可见范围")
+        try:
+            confirm_owner(ctx, handle, check, step)
+            snap = studio_snapshot(ctx, handle, check, 8, vid)
+        except (PageLoadError, Error):
+            continue
+        if not snap or vid not in snap.rows:
+            continue
+        status = snap.rows[vid]["status"]
+        if status in form.LABELS or status == "removed":
+            return {"postId": vid, "postStatus": status}
+    return result
+
+
 def publish(ctx, job, step, check, commit):
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     before = None
@@ -310,33 +380,45 @@ def publish(ctx, job, step, check, commit):
             progress=step,
             after_redirect=after_redirect,
         )
-        if isinstance(message, dict):
-            return message
-        # A crash while looking for the optional permalink must not turn an
-        # explicit success toast into a second attempt. Persist acceptance first.
+        # Persist explicit acceptance before any optional read-only follow-up.
+        result = message if isinstance(message, dict) else None
         if hasattr(step, "accepted"):
-            step.accepted(message)
-        if before:
-            step("已收到回执，正在查找这条作品")
-            try:
+            step.accepted(
+                "Studio 已收录作品，正在核对可见范围。" if result else message
+            )
+        timed = job.get("schedule", {}).get("timed")
+        if not before or (result and (timed or result["postStatus"] in form.LABELS)):
+            return message
+        step("已收到回执，正在查找这条作品")
+        try:
+            if not result:
                 if form._studio_path(page) not in form.CONTENT_PATHS:
                     page.wait_for_timeout(900)
-                result = (
-                    after_redirect()
-                    if form._studio_path(page) in form.CONTENT_PATHS
-                    else None
-                )
-                if result:
-                    return result
-            except (Error, StudioError):
-                pass
-        return message
+                if form._studio_path(page) in form.CONTENT_PATHS:
+                    result = after_redirect()
+            for attempt in range(3):
+                if result and (timed or result["postStatus"] in form.LABELS):
+                    break
+                check()
+                if attempt:
+                    page.wait_for_timeout(2200 * attempt)
+                after = studio_snapshot(ctx, job["handle"], check, 7)
+                match = receipts.match(job, before, after)
+                if match and (not result or match["postId"] == result["postId"]):
+                    result = match
+        except (Error, StudioError):
+            pass
+        return result or message
 
 
 def prepare_editor(ctx, page, job, step, check, before_upload=None):
     expected = job["handle"]
     step("正在核对账号")
-    confirm_owner(ctx, expected, check, step)
+    options = confirm_owner(ctx, expected, check, step)
+    if options and hasattr(step, "audiences"):
+        step.audiences(options, "profile")
+    if options and job.get("visibility") not in options:
+        raise form.PauseBatch("账号可见范围已变化，未上传。请重新选择。")
     check()
     if before_upload:
         before_upload()

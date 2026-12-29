@@ -14,6 +14,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import browser
+import planner
 import receipts
 import settings
 from playwright.sync_api import TimeoutError as BrowserTimeout
@@ -160,6 +161,7 @@ class Desk:
         self.worker = None
         self.focus = threading.Event()
         self.batch_ids = []
+        self.segment_completed = False
         self.active_id = ""
         self.sequence = 0
         self.stage_time = time.time()
@@ -175,6 +177,7 @@ class Desk:
         )
         self.accounts = data["accounts"]
         self.jobs = data["jobs"]
+        planner.recover(self.jobs)
         for j in self.jobs:
             if j["status"] == "submitted" and not j.get("postId"):
                 legacy = re.search(r"作品 ID (\d{13,22})。", j["note"])
@@ -214,15 +217,24 @@ class Desk:
             prior = {
                 (j["hash"], j["handle"]): j["status"]
                 for j in self.jobs
-                if j["status"] in ("submitted", "uncertain")
+                if j["status"] in ("submitted", "uncertain", "scheduled", *ACTIVE)
             }
+            sources = {}
             jobs = []
             for j in self.jobs:
                 row = {
                     k: v
                     for k, v in j.items()
-                    if k not in ("path", "hash", "before", "storageKey")
+                    if k not in ("path", "hash", "before", "storageKey", "schedule")
                 }
+                row["sourceId"] = sources.setdefault(j["hash"], j["id"])
+                if plan := j.get("schedule"):
+                    row.update(
+                        planId=plan["id"],
+                        dueAt=plan["due"],
+                        position=plan["index"] + 1,
+                        total=plan["total"],
+                    )
                 row["canMatch"] = bool(receipts.restore(j.get("before")))
                 if j["status"] in EDITABLE:
                     row["blocked"] = {
@@ -248,6 +260,7 @@ class Desk:
                 "version": self.sequence,
                 "revision": self.revision,
                 "chrome": bool(settings.chrome_binary()),
+                "grace": planner.GRACE,
             }
 
     def state(self, notice="", save=False):
@@ -315,6 +328,15 @@ class Desk:
                             )
                         elif j["status"] in ACTIVE:
                             j.update(status="draft", note="批次已停止，未提交。")
+                    if mode == "publish" and args[0][0].get("schedule"):
+                        ok = self.segment_completed and not self.stop.is_set()
+                        remaining = planner.finish(self.jobs, args[0], ok)
+                        if remaining:
+                            text = (
+                                f"本次已提交 {len(args[0])} 条，余下 {remaining} 条按计划等待。"
+                                if ok
+                                else text + f" 余下 {remaining} 条已退回队列。"
+                            )
                     self.busy = self.message = self.active_id = ""
                     self.prompt = None
                     self.stop.clear()
@@ -400,10 +422,11 @@ class Desk:
                 a = self.account(req["id"])
                 require(
                     not any(
-                        j["account"] == a["id"] and j["status"] == "uncertain"
+                        j["account"] == a["id"]
+                        and j["status"] in ("uncertain", "scheduled")
                         for j in self.jobs
                     ),
-                    "该账号有待核对的提交。请先在发布记录中处理。",
+                    "该账号有定时任务或待核对的提交。请先取消计划或核对记录。",
                 )
                 profile = self.profile(a["id"])
                 if profile.exists():
@@ -414,6 +437,15 @@ class Desk:
                         remember(j)
                         j.update(account="", handle="", status="draft", note="")
                 return self.state("已移除此账号的本地登录资料。", True)
+            if op == "cancelPlan":
+                group = req.get("planId")
+                require(isinstance(group, str) and group, "请选择需要取消的计划。")
+                pending = planner.waiting(self.jobs, group)
+                require(pending, "计划状态已变化，请刷新后核对。")
+                planner.release(pending, "已取消计划，未提交。")
+                return self.state(
+                    f"已取消 {len(pending)} 条计划，视频和文案仍在队列中。", True
+                )
             items = self.get(req["ids"])
             if op == "resolve":
                 require(
@@ -450,65 +482,28 @@ class Desk:
                     if not any(x["hash"] == j["hash"] for x in self.jobs):
                         (self.thumbs / (j["hash"] + ".jpg")).unlink(missing_ok=True)
                 return self.state("已从列表移除，原文件已保留。", True)
-            if op == "assign":
-                rows = req.get("rows")
-                require(
-                    isinstance(rows, list) and len(rows) == len(items),
-                    "分配数量不匹配。",
-                )
-                for row in rows:
+            if op == "distribute":
+                return self.distribute(items, req.get("targets"))
+            if op in ("assign", "edit"):
+                if op == "assign":
+                    rows = req.get("rows")
                     require(
-                        isinstance(row, dict)
-                        and set(row) <= {"caption", "account", "visibility"},
-                        "分配列无效。",
+                        isinstance(rows, list) and len(rows) == len(items),
+                        "分配数量不匹配。",
                     )
-                    if "caption" in row:
-                        require(
-                            isinstance(row["caption"], str)
-                            and len(row["caption"]) <= 2200,
-                            "每条文案最多 2200 字。",
-                        )
-                    if "visibility" in row:
-                        require(row["visibility"] in ("", *LABELS), "可见范围无效。")
-                    require(isinstance(row.get("account", ""), str), "账号选择无效。")
-                    if row.get("account"):
-                        self.account(row["account"])
-                for j, row in zip(items, rows, strict=True):
-                    remember(j)
-                    if "account" in row:
-                        j.pop("target", None)
-                    j.update(row)
-                    j.update(status="draft", note="", handle="")
-                return self.state(save=True)
-            if op == "edit":
-                changes = req["changes"]
-                require(
-                    set(changes) <= {"account", "caption", "visibility", "roundRobin"},
-                    "不支持的字段。",
-                )
-                if "caption" in changes:
-                    require(
-                        isinstance(changes["caption"], str)
-                        and len(changes["caption"]) <= 2200,
-                        "请将文案缩短至 2200 字以内。",
-                    )
-                if "visibility" in changes:
-                    require(changes["visibility"] in ("", *LABELS), "可见范围无效。")
-                require(isinstance(changes.get("account", ""), str), "账号选择无效。")
-                if changes.get("account"):
-                    self.account(changes["account"])
-                if changes.get("roundRobin"):
-                    require(self.accounts, "请先添加账号。")
-                for n, j in enumerate(items):
-                    remember(j)
-                    if "account" in changes or changes.get("roundRobin"):
-                        j.pop("target", None)
-                    if changes.get("roundRobin"):
-                        j["account"] = self.accounts[n % len(self.accounts)]["id"]
-                    for key in ("account", "caption", "visibility"):
-                        if key in changes:
-                            j[key] = changes[key]
-                    j.update(status="draft", note="", handle="")
+                else:
+                    changes = req.get("changes")
+                    require(isinstance(changes, dict), "不支持的字段。")
+                    rows = [dict(changes) for _ in items]
+                    for n, row in enumerate(rows):
+                        if row.pop("roundRobin", False):
+                            require(self.accounts, "请先添加账号。")
+                            row["account"] = self.accounts[n % len(self.accounts)]["id"]
+                edits = [
+                    self.valid_edit(j, row) for j, row in zip(items, rows, strict=True)
+                ]
+                for j, row in zip(items, edits, strict=True):
+                    self.apply_edit(j, row)
                 return self.state(save=True)
             if op == "publish":
                 auto_confirm = req.get("autoConfirm", True)
@@ -518,14 +513,21 @@ class Desk:
                     req.get("review") == [self.manifest(j) for j in items],
                     "任务发生变化，请重新核对。",
                 )
+                clock = planner.now()
+                require(
+                    items == sorted(items, key=lambda j: j.get("publishAt", 0)),
+                    "请按计划时间从早到晚核对发布顺序。",
+                )
                 seen = {
                     (j["hash"], j["handle"])
                     for j in self.jobs
-                    if j["status"] in ("submitted", "uncertain")
+                    if j["status"] in ("submitted", "uncertain", "scheduled")
                 }
                 for j in items:
                     a = self.account(j["account"])
-                    require(j["visibility"] in LABELS, "请为每条视频选择可见范围。")
+                    planner.validate(j)
+                    why = planner.problem(j, a, clock)
+                    require(not why, why)
                     require(
                         Path(j["path"]).is_file(), j["name"] + " 已移动，请重新导入。"
                     )
@@ -535,23 +537,251 @@ class Desk:
                         f"@{a['handle']} 已有相同视频的提交或待核对记录，未启动。",
                     )
                     seen.add(key)
+                reviews = [self.manifest(j) for j in items]
                 for j in items:
                     remember(j)
-                    j.pop("before", None)
-                    j.pop("promptActions", None)
-                    j.update(
-                        status="queued",
-                        note="",
-                        handle=self.account(j["account"])["handle"],
-                    )
+                    for field in (
+                        "before",
+                        "promptActions",
+                        "startedAt",
+                        "committedAt",
+                        "finishedAt",
+                    ):
+                        j.pop(field, None)
                 self.batch_ids = [j["id"] for j in items]
-                return self.start("publish", self.batch, items, auto_confirm)
+                group = planner.reserve(items, reviews, auto_confirm, clock)
+                try:
+                    self.persist()
+                except OSError:
+                    planner.release(items, "保存计划失败，未启动。")
+                    raise
+                if not self.tick(group):
+                    self.state(
+                        f"已安排 {len(items)} 次发布，请保持电脑唤醒并运行本机服务。"
+                    )
+                return
             raise StudioError("操作无效。")
+
+    def valid_edit(self, job, row):
+        require(
+            isinstance(row, dict)
+            and set(row) <= {"caption", "account", "visibility", *planner.TIMING},
+            "分配列无效。",
+        )
+        row = dict(row)
+        if "caption" in row:
+            require(
+                isinstance(row["caption"], str) and len(row["caption"]) <= 2200,
+                "每条文案最多 2200 字。",
+            )
+        if "visibility" in row:
+            require(row["visibility"] in ("", *LABELS), "可见范围无效。")
+        account_id = row.get("account", job["account"])
+        require(isinstance(account_id, str), "账号选择无效。")
+        if account_id:
+            account = self.account(account_id)
+            if row.get("visibility"):
+                require(
+                    planner.supports(account, row["visibility"]),
+                    f"@{account['handle']} 不支持这个可见范围，请重新选择。",
+                )
+            elif "account" in row and not planner.supports(
+                account, job.get("visibility")
+            ):
+                row["visibility"] = ""
+        planner.validate(row)
+        if row.get("publishAt"):
+            require(row["publishAt"] > planner.now(), "计划时间已过，请重新选择。")
+        return row
+
+    @staticmethod
+    def apply_edit(job, row):
+        remember(job)
+        if "account" in row:
+            job.pop("target", None)
+        job.update(row)
+        job.update(status="draft", note="", handle="")
+
+    def distribute(self, items, targets):
+        require(
+            isinstance(targets, list)
+            and targets
+            and len(targets) <= len(self.accounts),
+            "请选择要发布到的账号。",
+        )
+        require(
+            len({j["hash"] for j in items}) == len(items),
+            "同一视频只需勾选一行，再选择多个账号。",
+        )
+        chosen = {j["id"] for j in items}
+        occupied = {
+            (j["hash"], j.get("handle") or self.account(j["account"])["handle"])
+            for j in self.jobs
+            if j["id"] not in chosen and j.get("account")
+        }
+        groups = {}
+        for job in items:
+            edits = []
+            for target in targets:
+                require(
+                    isinstance(target, dict)
+                    and set(target) <= {"account", "visibility"}
+                    and target.get("account"),
+                    "请选择正确的账号和可见范围。",
+                )
+                row = self.valid_edit(job, target)
+                handle = self.account(row["account"])["handle"]
+                key = (job["hash"], handle)
+                require(
+                    key not in occupied,
+                    f"@{handle} 已有相同视频的任务或记录，请取消勾选这个账号。",
+                )
+                occupied.add(key)
+                edits.append(row)
+            groups[job["id"]] = edits
+        # Validate every pair before changing a single row. Clones reference
+        # the same managed file and never inherit a previous submit boundary.
+        result = []
+        for job in self.jobs:
+            if job["id"] not in groups:
+                result.append(job)
+                continue
+            source = {
+                k: job[k]
+                for k in (
+                    "path",
+                    "name",
+                    "hash",
+                    "size",
+                    "width",
+                    "height",
+                    "duration",
+                    "caption",
+                    "visibility",
+                    "managed",
+                    "storageKey",
+                    *planner.TIMING,
+                )
+                if k in job
+            }
+            if source.get("managed"):
+                source.setdefault("storageKey", job["id"])
+            for n, row in enumerate(groups[job["id"]]):
+                target = (
+                    job
+                    if not n
+                    else dict(source, id=uid(), note="", time="", account="")
+                )
+                self.apply_edit(target, row)
+                result.append(target)
+        self.jobs = result
+        return self.state(
+            f"已分配 {len(items)} 条视频，共 {len(items) * len(targets)} 次发布。", True
+        )
+
+    def verify_reservation(self, j):
+        plan = j["schedule"]
+        require(
+            plan["review"] == self.manifest(j)
+            and j["hash"] == plan["digest"]
+            and j["handle"] == plan["review"]["handle"]
+            and type(plan["autoConfirm"]) is bool,
+            "计划内容或账号已变化，请重新核对。",
+        )
+        require(
+            planner.supports(self.account(j["account"]), j["visibility"]),
+            "账号可见范围已变化，请重新核对。",
+        )
+        require(
+            not any(
+                other is not j
+                and other["status"] in ("submitted", "uncertain", "scheduled", *ACTIVE)
+                and other["handle"] == j["handle"]
+                and other["hash"] == j["hash"]
+                for other in self.jobs
+            ),
+            "已有相同视频的任务或提交，请先核对记录。",
+        )
+
+    def tick(self, group=None):
+        """Claim a due segment exactly once, under the same lock as user actions."""
+        with self.lock:
+            if self.busy:
+                return False
+            now = planner.now()
+            pending = planner.waiting(self.jobs, group)
+            if not pending or pending[0]["schedule"]["due"] > now:
+                return False
+            first = pending[0]["schedule"]
+            batch = planner.waiting(pending, first["id"])
+            segment = planner.segment(batch, now)
+            try:
+                require(
+                    now - first["due"] <= planner.GRACE,
+                    "已错过计划时间，未补发。请重新安排。",
+                )
+                for j in segment:
+                    self.verify_reservation(j)
+            except (StudioError, ValueError, KeyError, TypeError) as e:
+                reason = (
+                    str(e)
+                    if isinstance(e, StudioError)
+                    else "计划数据不完整，已取消自动发布。"
+                )
+                planner.release(batch, reason)
+                self.state(reason, True)
+                return True
+            self.batch_ids = [
+                j["id"]
+                for j in self.jobs
+                if j.get("batchId") == first["id"]
+                or j.get("schedule", {}).get("id") == first["id"]
+            ]
+            for j in segment:
+                j.update(status="queued", batchId=first["id"])
+            self.segment_completed = False
+            try:
+                self.start("publish", self.batch, segment, first["autoConfirm"])
+            except (OSError, RuntimeError):
+                self.busy = self.message = ""
+                planner.release(
+                    batch, "本机服务无法启动这批任务，未提交。请检查存储空间。"
+                )
+                self.state("无法保存发布进度，已暂停。", save=True)
+            return True
+
+    def set_audiences(self, account, options, source):
+        if not options:
+            return
+        options = [key for key in LABELS if key in options]
+        if not options:
+            return
+        # A matching profile category cannot widen a restricted Studio list.
+        if (
+            source == "profile"
+            and account.get("audienceSource") == "studio"
+            and any(
+                key in options and key in account["audiences"]
+                for key in ("everyone", "followers")
+            )
+        ):
+            return
+        account.update(audiences=options, audienceSource=source)
+        for job in self.jobs:
+            if (
+                job["status"] in EDITABLE
+                and job["account"] == account["id"]
+                and job.get("visibility")
+                and job["visibility"] not in options
+            ):
+                job.update(visibility="", note="账号可见范围已变化，请重新选择。")
+        self.state(save=True)
 
     def manifest(self, j):
         return {
             **{k: j[k] for k in ("id", "name", "caption", "visibility", "account")},
             "handle": self.account(j["account"])["handle"],
+            **{key: j[key] for key in planner.TIMING if j.get(key)},
         }
 
     def import_files(self, paths):
@@ -607,11 +837,17 @@ class Desk:
         profile = self.profile(id)
         save = False
         try:
+            current = []
+
+            def notify(message):
+                self.step(message)
+
+            notify.audiences = current.extend
             name = browser.login(
                 profile,
                 existing["handle"] if existing else "",
                 self.check,
-                self.step,
+                notify,
                 studio,
             )
             if studio:
@@ -636,6 +872,7 @@ class Desk:
                             item["account"] = id
                             item.pop("target", None)
                     save = True
+                self.set_audiences(self.account(id), current, "profile")
             return f"已连接 @{name}"
         finally:
             if not existing and not save:
@@ -643,6 +880,13 @@ class Desk:
 
     def release_copy(self, j):
         # Only remove a copy we own. Never remove a file imported by the Mac app.
+        if any(
+            other is not j
+            and other["path"] == j["path"]
+            and other["status"] != "submitted"
+            for other in self.jobs
+        ):
+            return
         token = j.get("storageKey", j["id"])
         if not j.get("managed") or not re.fullmatch(r"[a-f0-9]{32}", token):
             return
@@ -701,9 +945,12 @@ class Desk:
             self.step(f"{i + 1}/{len(accounts)} · 正在核对 @{a['handle']}")
             try:
                 with browser.chrome(self.profile(a["id"])) as ctx:
-                    browser.confirm_owner(ctx, a["handle"], self.check, self.step)
+                    options = browser.confirm_owner(
+                        ctx, a["handle"], self.check, self.step
+                    )
                 with self.lock:
                     a.update(time=stamp(), issue="")
+                    self.set_audiences(a, options, "profile")
                 good += 1
             except Stopped:
                 raise
@@ -726,7 +973,7 @@ class Desk:
                 with self.lock:
                     self.prompt = None
                     self.active_id = j["id"]
-                    j.update(status="working", time=stamp())
+                    j.update(status="working", time=stamp(), startedAt=planner.now())
                     self.state(save=True)
 
                 stage = "准备发布"
@@ -755,14 +1002,18 @@ class Desk:
                             j.update(note=msg, time=stamp())
                             self.persist()
                         self.step(
-                            f"{index + 1}/{len(items)} · @{j['handle']} · {msg}", prompt
+                            f"{j.get('schedule', {}).get('index', index) + 1}/{j.get('schedule', {}).get('total', len(items))} · @{j['handle']} · {msg}",
+                            prompt,
                         )
 
                 def commit(j=j, update=update):
                     with self.lock:
                         self.check()
                         j.update(
-                            status="committed", time=stamp(), note="正在点击发布按钮"
+                            status="committed",
+                            time=stamp(),
+                            committedAt=planner.now(),
+                            note="正在点击发布按钮",
                         )
                         self.persist()
                         update("正在点击发布按钮")
@@ -779,12 +1030,19 @@ class Desk:
                         with self.lock:
                             j["before"] = marker
 
+                def audiences(options, source="studio", j=j):
+                    with self.lock:
+                        self.set_audiences(self.account(j["account"]), options, source)
+
+                update.audiences = audiences
                 update.auto_confirm = auto_confirm
                 update.assist = update
                 update.baseline = baseline
                 update.accepted = accepted
                 try:
                     update("核对本地文件")
+                    if j.get("schedule"):
+                        self.verify_reservation(j)
                     require(
                         digest(j["path"]) == j["hash"],
                         "源文件已变化，未发送。请移除后重新导入。",
@@ -802,12 +1060,30 @@ class Desk:
                         j["status"] in ("committed", "submitted") and result,
                         "没有收到提交确认。",
                     )
+                    plan = j.get("schedule", {})
+                    if (
+                        plan.get("timed")
+                        and isinstance(result, dict)
+                        and result["postStatus"] in ("review", "submitted")
+                    ):
+                        # Keep the ID even if a user stops or closes Chrome while
+                        # waiting. This operation has no way to click Post again.
+                        with self.lock:
+                            note = self.capture_link(j, result)
+                            j.update(status="submitted", note=note)
+                            self.state(save=True)
+                        result = browser.follow_review(ctx, j, update, self.check)
+                        if result["postStatus"] != j["postStatus"]:
+                            with self.lock:
+                                remember(j)
                     with self.lock:
                         if isinstance(result, dict):
                             result = self.capture_link(j, result)
                         if j["status"] == "committed":
                             j.update(time=stamp())
-                        j.update(status="submitted", note=result)
+                        j.update(
+                            status="submitted", note=result, finishedAt=planner.now()
+                        )
                         self.account(j["account"]).update(time=stamp(), issue="")
                         self.persist()
                         self.release_copy(j)
@@ -815,6 +1091,15 @@ class Desk:
                     submitted += 1
                     if receipts.broader(j.get("postStatus"), j.get("visibility")):
                         return "Studio 显示的可见范围大于预期，已停止批次。请立即检查该作品。"
+                    if (
+                        plan.get("timed")
+                        and plan["index"] + 1 < plan["total"]
+                        and (
+                            not j.get("postId")
+                            or j.get("postStatus") != j["visibility"]
+                        )
+                    ):
+                        return "已收到提交回执，尚未核实可见范围。请先核对记录，余下任务已暂停。"
                 except Stopped:
                     raise
                 except Exception as e:  # noqa: BLE001 - even unexpected errors must preserve submission state
@@ -822,7 +1107,7 @@ class Desk:
                         self.persist()
                         self.release_copy(j)
                         self.state()
-                        return "已收到提交回执，获取链接时中断。请在发布记录查看。"
+                        return "已收到提交回执，核对作品时中断。请在发布记录查看。"
                     why = failure_reason(e, stage)
                     with self.lock:
                         uncertain = j["status"] == "committed"
@@ -862,4 +1147,5 @@ class Desk:
                     current = None
                     if self.stop.is_set():
                         raise Stopped()
+        self.segment_completed = not failed
         return f"批次结束 · 已提交 {submitted} 条，失败 {failed} 条"

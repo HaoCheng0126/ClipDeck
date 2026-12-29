@@ -192,6 +192,11 @@ AUDIENCES = {
         r"仅自己可见|只有你(?:可以|能)(?:看到|查看)(?:这条视频|此视频)",
         "only you",
     ),
+    "followers": (
+        "only (?:your )?followers can (?:see|view) (?:this |your )(?:video|post)",
+        r"(?:仅)?粉[丝絲]可[见見]",
+        "(?:your )?followers",
+    ),
     "friends": (
         "only (?:your )?friends can (?:see|view) (?:this |your )(?:video|post)",
         r"(?:仅)?好友可见",

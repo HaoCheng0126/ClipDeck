@@ -9,6 +9,7 @@ const esc = (v) =>
       ],
   );
 const paths = {
+  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
   folder: "M3 7h18l-2 13H5L3 7ZM3 7V4h6l2 3M12 10v7m-3-3h6",
   sparkle:
     "m10 3 2.4 6.4L19 12l-6.6 2.6L10 21l-2.4-6.4L1 12l6.6-2.6L10 3Zm9 0v6m-3-3h6",
@@ -57,11 +58,18 @@ function ico(n) {
 const all = (q, r = document) => Array.from(r.querySelectorAll(q));
 const session = $('meta[name="local-session"]')?.content || "";
 const mediaKey = $('meta[name="local-media"]')?.content || "";
-const privacy = { only_you: "仅自己", friends: "好友", everyone: "所有人" };
+const privacy = {
+  only_you: "仅自己",
+  friends: "好友",
+  followers: "粉丝",
+  everyone: "所有人",
+};
 const labels = {
   draft: "待发布",
   working: "处理中",
   queued: "排队中",
+  scheduled: "已安排",
+  followers: "粉丝可见",
   committed: "提交中",
   submitted: "已提交",
   failed: "失败",
@@ -130,15 +138,21 @@ const blocked = (j) => j.blocked?.[j.account];
 const problem = (j) =>
   j.missing
     ? "找不到原视频"
-    : blocked(j) === "submitted"
-      ? "这个账号已提交过相同视频"
-      : blocked(j)
-        ? "相同视频的上次提交还在等待核对"
-        : !account(j.account)
-          ? "请选择账号"
-          : !privacy[j.visibility]
-            ? "请选择可见范围"
-            : "";
+    : expired(j)
+      ? "计划时间已过"
+      : duplicateDestination(j)
+        ? "相同视频已分配给这个账号"
+        : blocked(j) === "scheduled"
+          ? "这个账号已安排相同视频"
+          : blocked(j) === "submitted"
+            ? "这个账号已提交过相同视频"
+            : blocked(j)
+              ? "相同视频的上次提交还在等待核对"
+              : !account(j.account)
+                ? "请选择账号"
+                : !choicesFor(account(j.account))[j.visibility]
+                  ? "请选择可见范围"
+                  : "";
 const busy = () => !!s.busy || importing;
 const nowWaiting = () =>
   s.prompt?.mode === "manual" ||
@@ -449,7 +463,7 @@ function envModal() {
       (offline ? "等待检测" : s.chrome ? "已安装" : "请先安装") +
       "</span></div>" +
       "<h3>启动真实工作台</h3><p>从 GitHub Releases 下载对应系统的压缩包并完整解压。Mac 双击 Start ClipDeck.command，Windows 双击 Start ClipDeck.cmd。浏览器会打开本机地址，请保持启动窗口开启。</p>" +
-      "<h3>文件和登录资料</h3><p>视频导入后会在本机保存工作副本。确认发布才会把视频上传到 TikTok。已确认提交或移除任务后释放副本，原文件不变。</p>" +
+      "<h3>文件和登录资料</h3><p>视频导入后会在本机保存工作副本。确认发布才会把视频上传到 TikTok。同一视频的所有任务均已提交或移除后，释放工作副本。原文件不变。</p>" +
       '<p>每个账号使用单独的 Chrome 窗口和登录资料。请不要将本机数据目录发给其他人。</p><p class="fine">ClipDeck 使用本地浏览器自动化，不接入第三方发布服务。TikTok 页面调整、登录验证及平台限制可能影响使用。</p>',
     (s.chrome ? "" : link("https://www.google.com/chrome/", "获取 Chrome")) +
       (offline && session
@@ -461,6 +475,8 @@ function help() {
   modal(
     "使用 ClipDeck",
     "<h3>一组视频，一次核对</h3><p>拖入视频，给每一行选择发布账号和可见范围。勾选几行可以批量设置，或按账号顺序轮流分配。点击封面可预览，文案会自动保存。</p>" +
+      "<h3>同一个视频发到多个账号</h3><p>点击账号旁的「多选」或工具栏的「多账号分发」，勾选目标账号。每个账号都会有一行，可单独修改文案和可见范围。批量可见范围只显示各账号共同支持的选项。</p>" +
+      "<h3>怎么定时和错开发布</h3><p>勾选任务后点「定时与间隔」，也可直接点某行的时间。按本机时间开始上传，上一条核对完成后再算间隔。确认发布前不会启动。可关网页，请保持电脑唤醒并运行启动窗口。错过 2 分钟会退回队列，未开始的计划可取消。</p>" +
       "<h3>第一次连接 TikTok</h3><p>在专用 Chrome 窗口完成登录。若未自动返回，打开自己的个人主页。每个账号单独添加，建议先用一条“仅自己”视频试发。</p>" +
       "<h3>弹窗会自动处理吗？</h3><p>会关闭已识别的编辑引导，等待音乐和内容检查。核对清单时可关闭本批次的自动确认。开启后，只会确认设置相符的普通发布弹窗。</p>" +
       "<p>授权、版权声明、安全验证和陌生提示会留给你。点「查看 Chrome」阅读原文。Continue 可能代表同意并直接发布，请勿重复点击 Post。陌生弹窗的分类提示只在本机生成。</p>" +
@@ -526,12 +542,12 @@ function empty() {
     "<span>文件和账号资料仅保存在本机，确认发布后才上传到 TikTok。</span></div>"
   );
 }
-function gridRow(j) {
+function gridRow(j, estimates) {
   const a = account(j.account),
     disabled = busy() || !editable(j),
     chosen = selected.has(j.id);
   const issue =
-    j.missing || blocked(j)
+    j.missing || blocked(j) || expired(j) || duplicateDestination(j)
       ? problem(j)
       : s.active === j.id && s.prompt
         ? ""
@@ -576,8 +592,19 @@ function gridRow(j) {
     (s.accounts.length
       ? select("account", j.id, accounts(), j.account, "选择账号", disabled)
       : select("account", j.id, {}, "", "待添加账号", true)) +
+    (s.accounts.length > 1 && editable(j)
+      ? btn("distribute", "多选", "", "plain multi", disabled, j.id)
+      : "") +
     "</div>" +
-    select("visibility", j.id, privacy, j.visibility, "可见范围", disabled) +
+    select(
+      "visibility",
+      j.id,
+      choicesFor(a),
+      j.visibility,
+      "可见范围",
+      disabled,
+    ) +
+    timeCell(j, disabled, estimates.get(j.id)) +
     tag(j) +
     btn("remove", "移除任务", "x", "plain iconOnly warn", disabled, j.id) +
     (issue
@@ -600,6 +627,12 @@ function gridRow(j) {
   );
 }
 function tools() {
+  if (queue().length && queue().every((j) => j.status === "scheduled"))
+    return (
+      '<div class="flex">' +
+      ico("clock") +
+      "<strong>已确认的发布计划</strong></div><small>取消计划后可以修改任务</small>"
+    );
   const d = busy() || !picked().length;
   return (
     '<div class="toolset"><strong>批量设置</strong>' +
@@ -611,8 +644,10 @@ function tools() {
       "分配账号",
       d || !s.accounts.length,
     ) +
+    btn("distribute", "多账号分发", "people", "soft", d || !s.accounts.length) +
     btn("round", "轮流分配", "rotate", "plain", d || s.accounts.length < 2) +
-    select("bulkVisibility", "", privacy, "", "可见范围", d) +
+    select("bulkVisibility", "", sharedChoices(picked()), "", "可见范围", d) +
+    btn("timing", "定时与间隔", "clock", "plain", d) +
     btn("suffix", "追加文案", "align", "plain", d) +
     '</div><div class="actions" id="removeSelected">' +
     (undo ? btn("undo", "撤销设置", "time", "plain", busy()) : "") +
@@ -632,6 +667,13 @@ function bar() {
       btn("history", "查看记录", "time", "plain")
     );
   }
+  if (queue().length && queue().every((j) => j.status === "scheduled"))
+    return (
+      '<div class="flex">已安排 <b>' +
+      queue().length +
+      " 条</b> · 可关闭本网页</div>" +
+      btn("history", "查看记录", "time", "plain")
+    );
   const list = picked(),
     miss = list.filter((j) => problem(j)),
     count = list.length;
@@ -639,8 +681,8 @@ function bar() {
     '<div class="flex"><span>已选 <b>' +
     count +
     "</b> / " +
-    queue().length +
-    " 条</span>" +
+    queue().filter(editable).length +
+    " 条任务</span>" +
     (miss.length
       ? "<span>" +
         (s.accounts.length
@@ -663,7 +705,9 @@ function bar() {
             ? "检查未就绪任务"
             : demo
               ? "模拟批量发布"
-              : "一键批量发布") +
+              : list.some((j) => j.publishAt)
+                ? "核对发布计划"
+                : "一键批量发布") +
             (count ? " (" + (miss.length || count) + ")" : ""),
           miss.length ? "check" : "send",
           "primary launch",
@@ -675,7 +719,7 @@ function bar() {
 function batchBanner() {
   if (hideResult || !s.batch?.length || s.busy || importing) return "";
   const batch = s.batch.map(lookup).filter(Boolean);
-  if (!batch.length) return "";
+  if (!batch.length || batch.some((j) => j.status === "scheduled")) return "";
   const n = (status) => batch.filter((j) => j.status === status).length,
     ok = n("submitted"),
     failed = n("failed"),
@@ -712,6 +756,7 @@ function batchBanner() {
 }
 function queuePage() {
   const jobs = queue(),
+    estimates = previewMap(),
     n = jobs.length,
     waiting = s.jobs.filter((j) => j.status === "uncertain").length;
   const a = demo
@@ -726,8 +771,15 @@ function queuePage() {
     "批量发布",
     n
       ? [
-          n + " 条视频",
-          jobs.filter((j) => !problem(j) && editable(j)).length + " 条已就绪",
+          sourceCount(jobs) + " 条视频",
+          n !== sourceCount(jobs) ? n + " 次发布" : "",
+          jobs.some((j) => j.status === "scheduled")
+            ? jobs.filter((j) => j.status === "scheduled").length + " 条已安排"
+            : "",
+          jobs.some(editable)
+            ? jobs.filter((j) => !problem(j) && editable(j)).length +
+              " 条已就绪"
+            : "",
           controls,
         ]
           .filter(Boolean)
@@ -760,13 +812,14 @@ function queuePage() {
   return (
     title +
     reminders +
+    planSummary() +
     '<section class="sheet queue"><div id="tools">' +
     tools() +
     '</div><div id="scroller" class="scroll">' +
     '<div class="row labels"><input aria-label="全选" type="checkbox" id="all" data-field="all" ' +
-    (busy() ? "disabled" : "") +
-    "><span>视频文件</span><span>发布文案</span><span>发布账号</span><span>可见范围</span><span>状态</span><span></span></div>" +
-    jobs.map(gridRow).join("") +
+    (busy() || !jobs.some(editable) ? "disabled" : "") +
+    '><span>视频文件</span><span>发布文案</span><span>发布账号</span><span>可见范围</span><span title="预计最早开始上传时间">预计开始</span><span>状态</span><span></span></div>' +
+    jobs.map((j) => gridRow(j, estimates)).join("") +
     '</div><footer id="bar" class="bar">' +
     bar() +
     "</footer></section>"
@@ -783,6 +836,9 @@ function accountsPage() {
         esc(a.handle) +
         "</b></div>" +
         '<div class="statuscol">' +
+        "<small>" +
+        esc(audienceNote(a)) +
+        "</small>" +
         (demo
           ? '<span class="tag sample">示例账号</span>'
           : (a.issue
@@ -923,7 +979,18 @@ function historyRows() {
         esc(privacy[j.visibility] || "未指定") +
         " · " +
         esc(fmtTime(j.time)) +
-        "</small></div>" +
+        "</small>" +
+        (j.startedAt && (j.publishAt || j.interval)
+          ? "<small>实际开始 " +
+            esc(localTime(Math.floor(j.startedAt), true)) +
+            "</small>"
+          : "") +
+        (j.committedAt
+          ? "<small>提交操作 " +
+            esc(inputDate(Math.floor(j.committedAt)).slice(11)) +
+            "</small>"
+          : "") +
+        "</div>" +
         "<div>" +
         tag(j) +
         "<small>" +
@@ -1146,9 +1213,18 @@ function refresh() {
   $("#all").indeterminate = n > 0 && n < total;
   $("#tools").innerHTML = tools();
   $("#bar").innerHTML = bar();
+  const estimates = previewMap();
   for (const box of all(".line input[type=checkbox]")) {
     box.checked = selected.has(box.dataset.id);
-    box.closest(".line").classList.toggle("selected", box.checked);
+    const row = box.closest(".line");
+    row.classList.toggle("selected", box.checked);
+    const job = lookup(box.dataset.id);
+    if (job && editable(job))
+      row.querySelector(".timecell").outerHTML = timeCell(
+        job,
+        busy(),
+        estimates.get(job.id),
+      );
   }
 }
 function render() {
@@ -1456,8 +1532,22 @@ function send(op, fields = {}) {
   return task;
 }
 async function setRows(list, rows, canUndo = true) {
+  rows = rows.map((row, i) => {
+    if (
+      row.account &&
+      !Object.hasOwn(row, "visibility") &&
+      !choicesFor(account(row.account))[list[i].visibility]
+    )
+      return { ...row, visibility: "" };
+    return row;
+  });
   const before = list.map((j, i) =>
-    Object.fromEntries(Object.keys(rows[i]).map((k) => [k, j[k]])),
+    Object.fromEntries(
+      Object.keys(rows[i]).map((k) => [
+        k,
+        j[k] ?? (["publishAt", "interval"].includes(k) ? 0 : ""),
+      ]),
+    ),
   );
   const ids = list.map((j) => j.id);
   undo = null;
@@ -1508,6 +1598,7 @@ function reveal(id) {
 function locate(list = picked()) {
   const item = list.find((j) => problem(j));
   if (!item) return;
+  if (expired(item)) return showTiming(list.filter(expired));
   if (item.missing) {
     pick(item.id);
     return;
@@ -1521,7 +1612,9 @@ function locate(list = picked()) {
   } else toast("「" + item.name + "」" + problem(item) + "。", true);
   const el = $(
     'select[data-field="' +
-      (!item.account || blocked(item) ? "account" : "visibility") +
+      (!item.account || blocked(item) || duplicateDestination(item)
+        ? "account"
+        : "visibility") +
       '"][data-id="' +
       item.id +
       '"]',
@@ -1654,8 +1747,14 @@ async function review(list = picked()) {
     envModal();
     return;
   }
+  list = ordered(list);
+  const timed = list.some((j) => j.publishAt || j.interval);
+  const scheduled = list.some((j) => j.publishAt);
+  const times = planTimes(list);
   const manifest = list.map(
-    ({ id, name, caption, visibility, account: a }) => ({
+    ({ id, name, caption, visibility, account: a, publishAt, interval }) => ({
+      ...(publishAt ? { publishAt } : {}),
+      ...(interval ? { interval } : {}),
       id,
       name,
       caption,
@@ -1668,27 +1767,48 @@ async function review(list = picked()) {
     size = new Set(manifest.map((j) => j.account)).size,
     pub = list.filter((j) => j.visibility === "everyone").length;
   const text = demo
-    ? "本次使用示例文件和账号，不会启动 Chrome 或真实发布。"
-    : "确认后依次上传，评论等设置沿用 Studio 当前选项。请勿切换账号或重复点发布。";
+    ? "示例演练会快进等待时间，不会启动 Chrome 或真实发布。"
+    : (timed
+        ? "计划时间为最早开始上传时间。前一条核对结束后再算间隔。可关闭网页，请保持电脑唤醒并运行启动窗口。超过 2 分钟未启动将取消余下计划。"
+        : "确认后依次上传。") +
+      "评论等设置沿用 Studio 当前选项。请勿切换账号或重复点发布。";
   const version = s.revision;
   const markup =
     "<p>共 <b>" +
-    list.length +
+    sourceCount(list) +
     " 条视频</b>，分配到 <b>" +
     size +
-    " 个账号</b>。其中 <b>" +
+    " 个账号</b>，共 <b>" +
+    list.length +
+    " 次发布</b>。其中 <b>" +
     pub +
     " 条</b>设为所有人可见。</p>" +
+    (timed
+      ? '<p class="fine">预计最早开始时间 · ' +
+        esc(Intl.DateTimeFormat().resolvedOptions().timeZone) +
+        "</p>"
+      : "") +
     list
       .map(
-        (j) =>
+        (j, i) =>
           '<div class="review"><div class="thumb"><img alt="" src="' +
           poster(j) +
           '"></div><div><b>' +
           esc(j.name) +
           "</b><small>" +
           esc(j.caption || "无文案") +
-          '</small></div><div class="review-account">' +
+          "</small>" +
+          (timed
+            ? '<small class="review-time">' +
+              esc(
+                i === 0 && !j.publishAt
+                  ? "确认后立即"
+                  : localTime(times[i].stamp, true),
+              ) +
+              (times[i].gap ? " · 至少间隔 " + gapLabel(times[i].gap) : "") +
+              "</small>"
+            : "") +
+          '</div><div class="review-account">' +
           avatar(account(j.account)) +
           "<b>@" +
           esc(nameOf(j)) +
@@ -1707,12 +1827,14 @@ async function review(list = picked()) {
     text +
     "</p>";
   modal(
-    demo ? "核对演练清单" : "确认批量发布",
+    demo ? "核对演练清单" : scheduled ? "核对发布计划" : "确认批量发布",
     markup,
     btn("close", "返回修改") +
       btn(
         "confirm",
-        demo ? "开始演练" : "确认发布 " + list.length + " 条",
+        demo
+          ? "开始演练"
+          : (scheduled ? "确认安排 " : "确认发布 ") + list.length + " 条",
         "send",
         "primary",
         true,
@@ -1964,7 +2086,7 @@ function confirmRemove(list) {
   const ids = list.map((j) => j.id);
   modal(
     "移除 " + ids.length + " 条任务？",
-    "<p>将清除这些任务和本机工作副本。你选取的原视频文件会保留。</p>",
+    "<p>将移除所选任务。其他任务仍使用的副本和原视频文件都会保留。</p>",
     btn("close", "取消") + btn("confirm", "移除任务", "", "danger"),
     async () => {
       undo = null;
@@ -2258,6 +2380,15 @@ document.addEventListener("click", (e) => {
       case "locate":
         locate(list);
         break;
+      case "distribute":
+        showDistribute(id ? [lookup(id)] : list);
+        break;
+      case "timing":
+        showTiming(id ? [lookup(id)] : list);
+        break;
+      case "cancelPlan":
+        cancelPlan(id);
+        break;
       case "round":
         showRound(list);
         break;
@@ -2333,6 +2464,8 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !demo && !importing) void poll(true);
 });
 setInterval(() => {
+  for (const target of all("[data-remaining]"))
+    target.textContent = secondsUntil(Number(target.dataset.remaining));
   const remaining = $("#promptTime");
   if (remaining && s.prompt?.until)
     remaining.textContent = timeLeft(s.prompt.until);
