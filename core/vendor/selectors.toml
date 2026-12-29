@@ -1,0 +1,8 @@
+# Extracted from tiktok-uploader config.toml (MIT, William Kaiser)
+split_window = "//button[./div[text()='Not now']]"
+upload_video = "//input[@type='file']"
+process_confirmation = "//div[contains(@class, 'resolution-label-text')]"
+description = "//div[@contenteditable='true']"
+post = "//button[@data-e2e='post_video_button']"
+post_now = "//button[.//div[text()='Post now']]"
+post_confirmation = "//div[contains(text(), 'Your video has been uploaded') or contains(text(), '视频已发布') or contains(text(), 'Video published')]"
