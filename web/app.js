@@ -141,6 +141,7 @@ const problem = (j) =>
             : "";
 const busy = () => !!s.busy || importing;
 const nowWaiting = () =>
+  s.prompt?.mode === "manual" ||
   s.message?.includes("请在 Chrome") ||
   s.message?.includes("需要你") ||
   s.message?.includes("征求");
@@ -310,6 +311,10 @@ function tag(j) {
       label = "已就绪";
     }
   }
+  if (s.active === j.id && s.prompt?.mode === "wait") {
+    t = "working";
+    label = "检查中";
+  }
   if (s.active === j.id && nowWaiting()) {
     t = "pending";
     label = "等你处理";
@@ -321,12 +326,26 @@ function tag(j) {
   return '<span class="tag ' + esc(t) + '">' + esc(label) + "</span>";
 }
 function prior(j) {
-  if (!j.history?.length) return "";
+  const steps = {
+    tour: "已自动关闭编辑引导",
+    wait: "自动等待平台检查",
+    auto: "已按清单确认普通发布弹窗",
+    manual: "已留给你在 Chrome 处理",
+  };
+  const actions = (j.promptActions || []).filter((a) =>
+    Object.hasOwn(steps, a.mode),
+  );
+  if (!j.history?.length && !actions.length) return "";
   return (
     '<details class="prior" data-id="' +
     esc(j.id) +
-    '"><summary>查看之前的记录</summary>' +
-    [...j.history]
+    '"><summary>' +
+    (actions.length ? "查看弹窗处理记录" : "查看之前的记录") +
+    "</summary>" +
+    actions
+      .map((a) => "<p>" + esc(a.time) + " · " + steps[a.mode] + "</p>")
+      .join("") +
+    [...(j.history || [])]
       .reverse()
       .map(
         (e) =>
@@ -443,7 +462,8 @@ function help() {
     "使用 ClipDeck",
     "<h3>一组视频，一次核对</h3><p>拖入视频，给每一行选择发布账号和可见范围。勾选几行可以批量设置，或按账号顺序轮流分配。点击封面可预览，文案会自动保存。</p>" +
       "<h3>第一次连接 TikTok</h3><p>在专用 Chrome 窗口完成登录。若未自动返回，打开自己的个人主页。每个账号单独添加，建议先用一条“仅自己”视频试发。</p>" +
-      "<h3>遇到弹窗</h3><p>工作台会提示你去 Chrome 处理授权、版权或安全验证。若看到 Ready to post?，请阅读说明后自行选择。Continue 表示同意，可能会直接发布。不要重复点击 Post。</p>" +
+      "<h3>弹窗会自动处理吗？</h3><p>会关闭已识别的编辑引导，等待音乐和内容检查。核对清单时可关闭本批次的自动确认。开启后，只会确认设置相符的普通发布弹窗。</p>" +
+      "<p>授权、版权声明、安全验证和陌生提示会留给你。点「查看 Chrome」阅读原文。Continue 可能代表同意并直接发布，请勿重复点击 Post。陌生弹窗的分类提示只在本机生成。</p>" +
       "<h3>结果怎么确认</h3><p>“已提交”表示收到平台回执。“审核中”的作品可能暂时只有自己可见。遇到“待核对”可以先点“查找回执”，或打开 Studio 查清结果。确认未提交再重试。</p>" +
       '<p class="fine">网页自动化存在平台限制。仅用于你有权管理的账号和内容。需要披露商业内容、AI 生成内容或其他特别设置时，请直接使用 TikTok Studio 发布。</p>',
     btn("environment", "本机环境", "monitor", "plain") +
@@ -510,7 +530,12 @@ function gridRow(j) {
   const a = account(j.account),
     disabled = busy() || !editable(j),
     chosen = selected.has(j.id);
-  const issue = j.missing || blocked(j) ? problem(j) : j.note;
+  const issue =
+    j.missing || blocked(j)
+      ? problem(j)
+      : s.active === j.id && s.prompt
+        ? ""
+        : j.note;
   const value = editing.has(j.id) ? editing.get(j.id) : j.caption;
   const stateClass =
     s.active === j.id
@@ -974,6 +999,50 @@ function historyPage() {
     "</div></section>"
   );
 }
+function timeLeft(until) {
+  const t = Math.max(0, Math.ceil(until - Date.now() / 1000));
+  return t
+    ? "还可等待 " + Math.floor(t / 60) + " 分 " + (t % 60) + " 秒"
+    : "正在核对结果";
+}
+function promptNote(info) {
+  if (!info) return "";
+  const label = {
+    tour: "已关闭引导",
+    wait: "自动等待",
+    manual: "需要你处理",
+    auto: "已自动确认",
+  }[info.mode];
+  if (!label) return "";
+  return (
+    '<div class="prompt-note"><div class="prompt-status">' +
+    ico(
+      ["auto", "tour"].includes(info.mode)
+        ? "check"
+        : info.mode === "manual"
+          ? "shield"
+          : "time",
+    ) +
+    "<b>" +
+    label +
+    "</b>" +
+    (info.suggestion
+      ? "<span>本机判断 · " + esc(info.suggestion) + "</span>"
+      : "") +
+    (info.until
+      ? '<span id="promptTime" aria-live="off">' +
+        timeLeft(info.until) +
+        "</span>"
+      : "") +
+    "</div>" +
+    (info.excerpt
+      ? '<div class="prompt-quote"><span>TikTok 提示</span><bdi dir="auto">' +
+        esc(info.excerpt) +
+        "</bdi></div>"
+      : "") +
+    "</div>"
+  );
+}
 function runBanner() {
   const prog = $("#progress"),
     mode = importing ? "import" : s.busy;
@@ -1000,17 +1069,22 @@ function runBanner() {
         check: "检查账号",
         receipt: "核对作品状态",
       }[mode] || "处理中";
-  const step = /核对新作品|回执|作品链接|查找这条/.test(message)
-    ? 4
-    : /发布按钮|提交中|点击发布|发布，|授权|人脸|版权提示|安全验证/.test(
-          message,
-        )
-      ? 3
-      : /文案|可见范围|再次核对|音乐和内容检查/.test(message)
-        ? 2
-        : /上传|处理视频/.test(message)
-          ? 1
-          : 0;
+  const step =
+    s.prompt && j
+      ? j.status === "committed"
+        ? 3
+        : 2
+      : /核对新作品|回执|作品链接|查找这条/.test(message)
+        ? 4
+        : /发布按钮|提交中|点击发布|发布，|授权|人脸|版权提示|安全验证/.test(
+              message,
+            )
+          ? 3
+          : /文案|可见范围|再次核对|音乐和内容检查/.test(message)
+            ? 2
+            : /上传|处理视频/.test(message)
+              ? 1
+              : 0;
   const cleaned = message.replace(/^\d+\/\d+ · @[^·]+ · /, "");
   prog.innerHTML =
     '<div class="running ' +
@@ -1021,7 +1095,9 @@ function runBanner() {
     esc(title) +
     "</b></div><p>" +
     esc(cleaned) +
-    ' <span id="elapsed"></span></p></div>' +
+    (s.prompt
+      ? "</p>" + promptNote(s.prompt) + "</div>"
+      : ' <span id="elapsed" aria-live="off"></span></p></div>') +
     '<div class="run-actions">' +
     (demo || importing
       ? ""
@@ -1593,7 +1669,7 @@ async function review(list = picked()) {
     pub = list.filter((j) => j.visibility === "everyone").length;
   const text = demo
     ? "本次使用示例文件和账号，不会启动 Chrome 或真实发布。"
-    : "确认后将依次上传到 TikTok。请不要切换账号或重复点发布。评论等设置沿用 Studio 当前选项。";
+    : "确认后依次上传，评论等设置沿用 Studio 当前选项。请勿切换账号或重复点发布。";
   const version = s.revision;
   const markup =
     "<p>共 <b>" +
@@ -1623,7 +1699,11 @@ async function review(list = picked()) {
           "</span></div>",
       )
       .join("") +
-    '<div id="checkResult"><p class="fine">正在核对文件和重复任务…</p></div><p class="fine">' +
+    '<div id="checkResult"><p class="fine">正在核对文件和重复任务…</p></div>' +
+    (demo
+      ? ""
+      : '<label class="confirm-option"><input type="checkbox" checked id="autoConfirm" aria-describedby="confirmScope"><span>自动确认本批次的常规发布弹窗<small id="confirmScope">仅限与清单一致的发布。版权声明、授权和安全验证仍由你处理。</small></span></label>') +
+    '<p class="fine">' +
     text +
     "</p>";
   modal(
@@ -1637,13 +1717,13 @@ async function review(list = picked()) {
         "primary",
         true,
       ),
-    async () => {
+    async (_text, _options, autoConfirm) => {
       if (s.revision !== version || busy()) {
         throw Error("任务已变化，请重新核对。");
       }
       hideResult = false;
       undo = null;
-      await send("publish", { ids, review: manifest });
+      await send("publish", { ids, review: manifest, autoConfirm });
       window.scrollTo({ top: 0 });
     },
     "confirm",
@@ -2053,11 +2133,12 @@ document.addEventListener("click", (e) => {
       options = all("[data-field=roundMember]:checked", dlg).map(
         (el) => el.value,
       ),
+      autoConfirm = $("#autoConfirm")?.checked === true,
       txt = $("#appendText")?.value.trim();
     confirmFn = null;
     dlg.close();
     Promise.resolve()
-      .then(() => action(txt, options))
+      .then(() => action(txt, options, autoConfirm))
       .catch(fail)
       .finally(() => {
         dialogPending = false;
@@ -2252,6 +2333,9 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !demo && !importing) void poll(true);
 });
 setInterval(() => {
+  const remaining = $("#promptTime");
+  if (remaining && s.prompt?.until)
+    remaining.textContent = timeLeft(s.prompt.until);
   const el = $("#elapsed");
   if (el && s.busy && s.stageTime && !demo) {
     const t = Math.max(0, Math.floor(Date.now() / 1000 - s.stageTime));

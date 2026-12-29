@@ -1066,6 +1066,37 @@ input::placeholder {
   margin-top: 5px;
   color: inherit;
 }
+.prompt-note {
+  margin-top: 10px;
+  overflow-wrap: anywhere;
+  font-size: 0.875rem;
+}
+.prompt-status,
+.prompt-quote {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: center;
+}
+.prompt-status .ic {
+  width: 16px;
+  height: 16px;
+}
+.prompt-status #promptTime {
+  font-variant-numeric: tabular-nums;
+}
+.prompt-quote {
+  margin-top: 8px;
+  color: var(--ink);
+  align-items: baseline;
+}
+.prompt-quote span {
+  color: var(--sub);
+}
+.prompt-quote bdi {
+  flex: 1 1 220px;
+  min-width: 0;
+}
 .running .legend {
   margin-top: 14px;
   gap: 0;
@@ -1358,6 +1389,26 @@ dialog .alert {
   padding: 14px 0;
   overflow-wrap: anywhere;
   border-bottom: 1px solid var(--edge);
+}
+.confirm-option {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  cursor: pointer;
+  margin-top: 16px;
+  color: var(--ink);
+  font-weight: 600;
+  font-size: 0.925rem;
+}
+.confirm-option input[type="checkbox"] {
+  margin-top: 2px;
+}
+.confirm-option small {
+  display: block;
+  color: var(--sub);
+  font-weight: 400;
+  margin-top: 3px;
+  font-size: 0.875rem;
 }
 .review small {
   margin-top: 5px;

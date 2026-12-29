@@ -277,7 +277,7 @@ def publish(ctx, job, step, check, commit):
             step.baseline(before)
         page.bring_to_front()
 
-    with form.editor_tour_handler(page):
+    with form.editor_tour_handler(page, step):
         frame, guard, final_check = prepare_editor(ctx, page, job, step, check, capture)
 
         def before_post():
@@ -360,7 +360,16 @@ def prepare_editor(ctx, page, job, step, check, before_upload=None):
             raise StudioError("上传窗口与分配目标不一致，未发送视频。")
 
     guard.focus = lambda: focus_if_requested(check, page)
+
+    def recheck_after_prompt():
+        guard()
+        step("正在重新核对登录账号")
+        confirm_owner(ctx, expected, guard, step)
+        page.bring_to_front()
+        guard()
+
     guard.verify_upload = verify_upload
+    guard.reconfirm = recheck_after_prompt
     guard()
     actual = owner(page)
     if actual and actual != expected:
@@ -385,5 +394,13 @@ def prepare_editor(ctx, page, job, step, check, before_upload=None):
         ):
             raise StudioError("发布页面或登录账号已变化，未提交。")
 
+    def reconfirm():
+        recheck_after_prompt()
+        try:
+            final_check()
+        except StudioError as error:
+            raise StudioError("二次确认时页面或账号已变化，已停止自动确认。") from error
+
+    guard.reconfirm = reconfirm
     step("正在检查发布按钮和表单")
     return frame, guard, final_check

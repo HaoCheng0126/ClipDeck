@@ -414,3 +414,110 @@ def test_restart_when_launched_from_background(tmp_path):
             if p.poll() is None:
                 p.kill()
                 p.wait()
+
+
+def test_assistant_is_per_batch_and_snippet_is_ephemeral(service, ui, monkeypatch):
+    import time
+    from contextlib import nullcontext
+
+    d = service.desk
+    a = {"id": uid(), "handle": "coast.example"}
+    with d.lock:
+        d.accounts.append(a)
+        upload(d, "海边🌊" + "超长名字" * 16 + ".mp4")
+        d.jobs[0].update(account=a["id"], visibility="only_you")
+        d.state(save=True)
+    ui.reload()
+    calls = []
+    excerpt = "Private example <img src=x> فقط للاختبار 🌊 " + "長" * 104
+    monkeypatch.setattr(browser, "chrome", lambda _: nullcontext(object()))
+
+    def post(ctx, j, step, check, commit):
+        calls.append(step.auto_confirm)
+        commit()
+        step.assist(
+            "请在 Chrome 中处理提示。",
+            {
+                "mode": "manual",
+                "excerpt": excerpt,
+                "until": int(time.time() + 900),
+                "suggestion": "可能涉及个人信息",
+            },
+        )
+        d.stop.wait(15)
+        check()
+        pytest.fail("expected user stop")
+
+    monkeypatch.setattr(browser, "publish", post)
+    ui.locator("[data-act=review]").click()
+    expect(ui.locator("#autoConfirm")).to_be_checked()
+    ui.locator("#autoConfirm").uncheck()
+    expect(ui.locator("[data-act=confirm]")).to_be_enabled()
+    ui.locator("[data-act=confirm]").evaluate("el=>{for(let i=0;i<10;i++) el.click()}")
+    expect(ui.locator(".prompt-status")).to_contain_text("需要你处理")
+    expect(ui.locator("#promptTime")).to_contain_text("还可等待")
+    expect(ui.locator(".prompt-quote bdi")).to_have_text(excerpt)
+    assert not ui.locator(".prompt-quote img").count()
+    assert calls == [False]
+    for width, height in [(1440, 835), (890, 550), (390, 844), (330, 680)]:
+        ui.set_viewport_size({"width": width, "height": height})
+        assert ui.evaluate("document.documentElement.scrollWidth<=innerWidth")
+    ui.locator('button[data-act="focus"]').click()
+    assert d.focus.wait(2)
+    assert "Private example" not in d.db.read_text(encoding="utf-8")
+    ui.locator("[data-act=stop]").click()
+    expect(ui.locator("#progress")).to_be_hidden()
+    assert d.jobs[0]["status"] == "uncertain"
+    assert d.snapshot()["prompt"] is None
+    assert d.jobs[0]["promptActions"][0]["mode"] == "manual"
+    expect(ui.locator("details.prior summary")).to_have_text("查看弹窗处理记录")
+    ui.locator("details.prior summary").click()
+    expect(ui.locator("details.prior")).to_contain_text("在 Chrome 处理")
+    assert "Private example" not in d.db.read_text(encoding="utf-8")
+    assert calls == [False]
+
+
+def test_reject_ambiguous_auto_confirm_flag(tmp_path):
+    d = Desk(tmp_path, lambda _: None)
+    id = upload(d)
+    a = {"id": uid(), "handle": "creator"}
+    d.accounts.append(a)
+    d.jobs[0].update(account=a["id"], visibility="only_you")
+    for value in ("false", 1, [], None):
+        with pytest.raises(StudioError, match="弹窗处理方式"):
+            d.dispatch(
+                {
+                    "op": "publish",
+                    "ids": [id],
+                    "review": [d.manifest(d.jobs[0])],
+                    "autoConfirm": value,
+                }
+            )
+    assert d.jobs[0]["status"] == "draft"
+    assert not d.busy
+
+
+def test_check_timeout_does_not_start_next_upload(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    from vendor.studio_form import PauseBatch
+
+    d = Desk(tmp_path, lambda _: None)
+    ids = [upload(d, "one.mp4"), upload(d, "two.mp4", "fields")]
+    a = {"id": uid(), "handle": "creator"}
+    d.accounts.append(a)
+    for j in d.jobs:
+        j.update(account=a["id"], visibility="only_you")
+    calls = []
+    monkeypatch.setattr(browser, "chrome", lambda _: nullcontext(object()))
+
+    def blocked(ctx, j, step, check, commit):
+        calls.append(j["id"])
+        raise PauseBatch("检查尚未完成，未点击发布。")
+
+    monkeypatch.setattr(browser, "publish", blocked)
+    d.dispatch({"op": "publish", "ids": ids, "review": [d.manifest(j) for j in d.jobs]})
+    d.worker.join(5)
+    assert calls == ids[:1]
+    assert [j["status"] for j in d.jobs] == ["failed", "draft"]
+    assert "已暂停" in d.latest_notice

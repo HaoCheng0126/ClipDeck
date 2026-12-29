@@ -409,6 +409,8 @@ def test_upload_with_studio_tour(setup, monkeypatch):
     start(d)
     assert d.jobs[0]["status"] == "submitted", d.jobs
     assert len(sink) == 1 and sink[0][1]["filename"] == Path(files[0]).name
+    assert [event["mode"] for event in d.jobs[0]["promptActions"]] == ["tour", "auto"]
+    assert all(set(event) == {"mode", "time"} for event in d.jobs[0]["promptActions"])
 
 
 def test_tour_handler_does_not_accept_other_prompts():
@@ -695,12 +697,19 @@ def test_no_schedule_and_no_early_submit(studio_page):
 def test_never_confirm_unsupported_warning(studio_page):
     page = studio_page
     page.set_content(
-        '<div class="TUXModal">Disable privacy settings? <button onclick="window.confirmed=true">Post now</button></div>'
+        '<div class="TUXModal">Disable privacy settings? <button onclick="window.confirmed=(window.confirmed||0)+1">Post now</button></div>'
     )
     assert form._plain_post_now(page) is None
-    with pytest.raises(StudioError, match="额外确认"):
-        form._wait_for_receipt(page, page.main_frame, {"caption": "sample"}, 0.6, None)
-    assert not page.evaluate("!!window.confirmed")
+    with pytest.raises(StudioError, match="可见范围或隐私"):
+        form._wait_for_receipt(
+            page,
+            page.main_frame,
+            {"caption": "sample", "visibility": "only_you"},
+            0.6,
+            None,
+            lambda: None,
+        )
+    assert page.evaluate("window.confirmed||0") == 0
 
 
 def test_content_title_is_not_receipt_but_success_toast_is(studio_page):

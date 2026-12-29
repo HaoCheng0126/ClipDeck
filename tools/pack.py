@@ -85,6 +85,7 @@ def windows(build, cache):
     )
     for name in [
         "core/browser.py",
+        "core/studio_prompts.py",
         "core/queue_store.py",
         "core/receipts.py",
         "core/server.py",

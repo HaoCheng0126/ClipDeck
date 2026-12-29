@@ -17,7 +17,7 @@ import browser
 import receipts
 import settings
 from playwright.sync_api import TimeoutError as BrowserTimeout
-from vendor.studio_form import LABELS, StudioError
+from vendor.studio_form import LABELS, PauseBatch, StudioError
 
 EDITABLE = {"draft", "failed"}
 ACTIVE = {"queued", "working", "committed"}
@@ -156,6 +156,7 @@ class Desk:
         self.stop = threading.Event()
         self.busy = ""
         self.message = ""
+        self.prompt = None
         self.worker = None
         self.focus = threading.Event()
         self.batch_ids = []
@@ -237,6 +238,7 @@ class Desk:
                 "accounts": [dict(a) for a in self.accounts],
                 "busy": self.busy,
                 "message": self.message,
+                "prompt": dict(self.prompt) if self.prompt else None,
                 "stopping": self.stop.is_set(),
                 "active": self.active_id,
                 "batch": list(self.batch_ids),
@@ -258,9 +260,12 @@ class Desk:
             self.sequence += 1
             self.emit({"state": self.snapshot(), "notice": notice})
 
-    def step(self, message):
+    def step(self, message, prompt=None):
         with self.lock:
             self.message = message
+            # A short dialog excerpt is transient. Never place it in job notes,
+            # history, diagnostic strings or the on-disk queue.
+            self.prompt = prompt
             self.stage_time = time.time()
             self.state()
 
@@ -272,6 +277,7 @@ class Desk:
         self.stop.clear()
         self.focus.clear()
         self.stage_time = time.time()
+        self.prompt = None
         self.busy = mode
         self.message = {
             "publish": "正在准备发布…",
@@ -310,6 +316,7 @@ class Desk:
                         elif j["status"] in ACTIVE:
                             j.update(status="draft", note="批次已停止，未提交。")
                     self.busy = self.message = self.active_id = ""
+                    self.prompt = None
                     self.stop.clear()
                     self.state(notice=text, save=True)
 
@@ -504,6 +511,8 @@ class Desk:
                     j.update(status="draft", note="", handle="")
                 return self.state(save=True)
             if op == "publish":
+                auto_confirm = req.get("autoConfirm", True)
+                require(type(auto_confirm) is bool, "请确认本批次的弹窗处理方式。")
                 # Compare the entire human-reviewed manifest. Never infer a destination.
                 require(
                     req.get("review") == [self.manifest(j) for j in items],
@@ -529,13 +538,14 @@ class Desk:
                 for j in items:
                     remember(j)
                     j.pop("before", None)
+                    j.pop("promptActions", None)
                     j.update(
                         status="queued",
                         note="",
                         handle=self.account(j["account"])["handle"],
                     )
                 self.batch_ids = [j["id"] for j in items]
-                return self.start("publish", self.batch, items)
+                return self.start("publish", self.batch, items, auto_confirm)
             raise StudioError("操作无效。")
 
     def manifest(self, j):
@@ -707,29 +717,46 @@ class Desk:
             else "。"
         )
 
-    def batch(self, items):
+    def batch(self, items, auto_confirm=True):
         submitted = failed = 0
         with ExitStack() as stack:
             current = None
             for index, j in enumerate(items):
                 self.check()
                 with self.lock:
+                    self.prompt = None
                     self.active_id = j["id"]
                     j.update(status="working", time=stamp())
                     self.state(save=True)
 
                 stage = "准备发布"
 
-                def update(msg, index=index, j=j):
+                def update(msg, prompt=None, index=index, j=j):
                     nonlocal stage
                     stage = msg.removeprefix("正在")
                     with self.lock:
+                        # Keep only whitelisted action codes and timestamps, never
+                        # the dialog text or classifier output.
+                        if prompt and prompt.get("mode") in (
+                            "tour",
+                            "wait",
+                            "auto",
+                            "manual",
+                        ):
+                            actions = j.setdefault("promptActions", [])
+                            if not actions or actions[-1]["mode"] != prompt["mode"]:
+                                actions.append(
+                                    {"mode": prompt["mode"], "time": stamp()}
+                                )
+                                del actions[:-12]
                         if j["status"] == "committed" and j["note"] != msg:
                             if "请在 Chrome" in j["note"]:
                                 remember(j)
                             j.update(note=msg, time=stamp())
                             self.persist()
-                        self.step(f"{index + 1}/{len(items)} · @{j['handle']} · {msg}")
+                        self.step(
+                            f"{index + 1}/{len(items)} · @{j['handle']} · {msg}", prompt
+                        )
 
                 def commit(j=j, update=update):
                     with self.lock:
@@ -752,6 +779,8 @@ class Desk:
                         with self.lock:
                             j["before"] = marker
 
+                update.auto_confirm = auto_confirm
+                update.assist = update
                 update.baseline = baseline
                 update.accepted = accepted
                 try:
@@ -811,6 +840,10 @@ class Desk:
                     if uncertain:
                         return "有一条提交待核对，余下任务已暂停。请查看发布记录。"
                     failed += 1
+                    if isinstance(e, PauseBatch):
+                        return (
+                            "发布前仍有提示或检查未完成，已暂停余下任务。本条未提交。"
+                        )
                     if any(
                         word in why
                         for word in (

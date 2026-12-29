@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import studio_prompts as prompts
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
@@ -37,8 +38,28 @@ class StudioError(Exception):
     """Only these messages are intended for the UI."""
 
 
+class PauseBatch(StudioError):
+    """A blocking prompt before submission. Do not start another upload."""
+
+
+def _inform(progress, message, mode, deadline=None, *, text="", hint=""):
+    if not progress:
+        return
+    if not hasattr(progress, "assist"):
+        progress(message)
+        return
+    info = {"mode": mode}
+    if deadline is not None:
+        info["until"] = int(time.time() + max(0, deadline - time.monotonic()))
+    if mode == "manual" and text:
+        info["excerpt"] = prompts.preview(text, hint)
+        if hint == prompts.PROMPT and info["excerpt"]:
+            info["suggestion"] = prompts.suggest(text)
+    progress.assist(message, info)
+
+
 @contextmanager
-def editor_tour_handler(page):
+def editor_tour_handler(page, progress=None):
     """Handle Studio's editorial tour, including when it appears mid-action.
 
     Require the specific tour, title and acknowledgement together. Other
@@ -55,7 +76,7 @@ def editor_tour_handler(page):
                 r"New editing features added|新增编辑功能|新增編輯功能", re.IGNORECASE
             )
         )
-        .filter(has=button)
+        .filter(has=button, has_not_text=prompts.SENSITIVE)
     )
 
     def acknowledge(dialog):
@@ -66,8 +87,11 @@ def editor_tour_handler(page):
             in ("www.tiktok.com", "tiktok.com", "www.tiktokstudio.com")
             and current.path.rstrip("/")
             in ("/tiktokstudio/upload", "/creator-center/upload")
+        ) and (
+            dialog.locator("input,select,textarea,a[href],[role=checkbox]").count() == 0
         ):
             dialog.get_by_role("button", name=label).click(timeout=3000)
+            _inform(progress, "已关闭 TikTok 的编辑功能引导。", "tour")
 
     page.add_locator_handler(tour, acknowledge)
     try:
@@ -97,14 +121,6 @@ def _wait(page, check, cond, seconds, why):
         if time.monotonic() >= end:
             raise StudioError(why)
         page.wait_for_timeout(350)
-
-
-def _remove_split_window(page):
-    # Upstream _remove_split_window. Dismiss only the optional "Not now" tour.
-    window_xpath = X["split_window"]
-    window = page.locator(f"xpath={window_xpath}")
-    if window.count() == 1 and window.is_visible():
-        window.click(timeout=2000)
 
 
 def _video_input(page, trusted):
@@ -140,7 +156,9 @@ def _check_upload_error(frame):
         raise StudioError("TikTok 未能处理这个视频，请检查格式和时长。")
 
 
-def _ensure_clickable(page, el, check, progress=None, *, wait_seconds=120):
+def _ensure_clickable(
+    page, el, check, progress=None, *, wait_seconds=prompts.HUMAN_SECONDS
+):
     """Retry only the actionability check. A real send is never retried."""
     until = time.monotonic() + wait_seconds
     waiting = False
@@ -153,20 +171,66 @@ def _ensure_clickable(page, el, check, progress=None, *, wait_seconds=120):
             if "intercepts pointer events" not in str(exc):
                 raise
             if time.monotonic() >= until:
-                raise StudioError(
+                raise PauseBatch(
                     "页面提示仍遮挡操作区，等待处理超时，未提交。"
                 ) from exc
-            if not waiting:
+            hint, excerpt, _ = _notices([page])
+            kind = hint or prompts.PROMPT
+            if kind == prompts.PENDING and kind != waiting:
+                _inform(
+                    progress, "正在等待 TikTok 完成检查，不会跳过检查。", "wait", until
+                )
+                waiting = kind
+            elif kind != waiting:
                 page.bring_to_front()
-                if progress:
-                    progress(
-                        "请在 Chrome 中处理遮挡页面的提示，完成后会自动继续。不要手动点击发布。"
-                    )
-                waiting = True
+                _inform(
+                    progress,
+                    kind + "。请在 Chrome 中处理，完成后会自动继续。不要手动点击发布。",
+                    "manual",
+                    until,
+                    text=excerpt,
+                    hint=kind,
+                )
+                waiting = kind
             page.wait_for_timeout(300)
     if waiting and progress:
         progress("正在重新核对发布表单")
     check()
+    return bool(waiting)
+
+
+def _guard_overlay(page, frame, check, progress, seconds=prompts.HUMAN_SECONDS):
+    """Never upload through another draft or send through a visible consent."""
+    scopes = [page] if frame == page.main_frame else [page, frame]
+    deadline = time.monotonic() + seconds
+    last = ""
+    while True:
+        check()
+        hint, text, target = _notices(scopes)
+        if target is None:
+            return bool(last)
+        if hint != last:
+            last = hint
+            if hint == prompts.PENDING:
+                _inform(
+                    progress,
+                    "正在等待 TikTok 检查结束，不会跳过检查。",
+                    "wait",
+                    deadline,
+                )
+            else:
+                page.bring_to_front()
+                advice = (
+                    "。请在 Chrome 核对原稿，工作台不会自动丢弃或覆盖它。不要点击发布。"
+                    if hint == prompts.DRAFT
+                    else "。请在 Chrome 查看提示，处理后将重新核对。不要手动点击发布。"
+                )
+                _inform(
+                    progress, hint + advice, "manual", deadline, text=text, hint=hint
+                )
+        if time.monotonic() >= deadline:
+            raise PauseBatch("页面提示仍未处理，已暂停批次，未点击发布。")
+        page.wait_for_timeout(380)
 
 
 def _set_video(page, path, trusted, check, progress=None):
@@ -181,6 +245,20 @@ def _set_video(page, path, trusted, check, progress=None):
     check()
     if not trusted(frame.url):
         raise StudioError("上传页面已改变，未选择视频。")
+    # File input selection does not invoke Playwright's actionability handlers.
+    # Trigger the known editor tour handler without clicking the page.
+    if page.locator('.react-joyride__tooltip[role="alertdialog"]:visible').count():
+        try:
+            page.locator("body").hover(trial=True, timeout=2300)
+        except PlaywrightTimeout:
+            pass
+    if _guard_overlay(page, frame, check, progress):
+        # A recovered draft is not a blank upload target, even if the file
+        # input is still present elsewhere in the DOM.
+        if _editor(frame) or _ready(frame):
+            raise PauseBatch("Studio 正在编辑另一份草稿，已停止，未上传本条视频。")
+        if hasattr(check, "reconfirm"):
+            check.reconfirm()
     if hasattr(check, "verify_upload"):
         check.verify_upload(frame)
     upload_box.set_input_files(path, timeout=60000)
@@ -213,29 +291,54 @@ def _set_video(page, path, trusted, check, progress=None):
     return frame
 
 
-def _wait_checks(page, frame, check, step, seconds=640):
-    # If enabled by the creator, let these checks finish. Never bypass a warning.
+def _checking(frame):
+    # Scope text to visible, non-editable nodes. Caption and file names can
+    # contain exactly the same text as a Studio check.
+    return frame.get_by_text(prompts.PROGRESS).evaluate_all(
+        """els => els.some(el => el.getClientRects().length &&
+            getComputedStyle(el).visibility === 'visible' &&
+            !el.closest('[contenteditable],[role=textbox],textarea,[data-e2e*=caption i],[data-e2e*=preview i],[class*=file-name i],[class*=filename i],a,button,[role=row],tr'))"""
+    ) or frame.locator(
+        ':is([data-e2e*="check" i],[class*="copyright-check" i],[class*="content-check" i]) '
+        ":is([role=progressbar],[aria-busy=true],progress),"
+        '[data-e2e*="check" i]:is([aria-busy=true],[role=progressbar])'
+    ).evaluate_all("""els => els.some(el => {
+            if (!el.getClientRects().length || getComputedStyle(el).visibility !== 'visible' ||
+                el.closest('[aria-hidden=true],[contenteditable],[role=textbox],textarea,[data-e2e*=caption i]')) return false;
+            if (el.getAttribute('aria-busy')==='true') return true;
+            if (el.tagName==='PROGRESS') return el.position < 1;
+            const value=el.getAttribute('aria-valuenow');
+            const limit=Number(el.getAttribute('aria-valuemax') || 100);
+            return value === null || !Number.isFinite(Number(value)) || !Number.isFinite(limit) || limit <= 0 || Number(value)<limit;
+        })""")
+
+
+def _wait_checks(page, frame, check, step, seconds=prompts.CHECK_SECONDS):
+    # Allow a short render/settle interval so a late spinner or second
+    # sequential check cannot be mistaken for an immediate all-clear.
     deadline = time.monotonic() + seconds
     waiting = False
-    labels = frame.get_by_text(
-        re.compile(
-            r"^(?:Checking in progress|Checks in progress|正在检查|检查中|檢查中)",
-            re.IGNORECASE,
-        )
-    )
-    while labels.evaluate_all(
-        """els=>els.some(e=>e.getClientRects().length && !e.closest('[contenteditable],[role=textbox],textarea,[data-e2e*=caption]'))"""
-    ):
+    clear_since = None
+    while True:
         check()
         _check_upload_error(frame)
-        if not waiting:
-            step("正在等待 TikTok 完成音乐和内容检查，期间可以查看进度。")
-            waiting = True
+        if _checking(frame):
+            clear_since = None
+            if not waiting:
+                _inform(
+                    step,
+                    "正在等待 TikTok 完成音乐和内容检查，结束后自动继续。",
+                    "wait",
+                    deadline,
+                )
+                waiting = True
+        else:
+            clear_since = clear_since or time.monotonic()
+            if time.monotonic() - clear_since >= 1.05:
+                return
         if time.monotonic() >= deadline:
-            raise StudioError(
-                "TikTok 的发布前检查尚未完成，未点击发布。请查看 Studio。"
-            )
-        page.wait_for_timeout(650)
+            raise PauseBatch("TikTok 的发布前检查尚未完成，未点击发布。请查看 Studio。")
+        page.wait_for_timeout(380)
 
 
 def _editor(frame):
@@ -366,24 +469,14 @@ def _ready(frame):
     return post_btn if post_btn and _enabled(post_btn) else None
 
 
-def _prepare_post(page, frame, job, check, progress=None):
-    """Validate the editor without submitting anything, including in live diagnostics."""
-    post_btn = _wait(
-        page,
-        check,
-        lambda: _ready(frame),
-        180,
-        "发布按钮不可用，请检查 TikTok 的页面提示。",
-    )
-    post_btn.scroll_into_view_if_needed(timeout=6000)
-    _ensure_clickable(page, post_btn, check, progress)
+def _review_form(frame, job):
     if frame.locator('input[type="radio"][value="schedule"]:checked').count():
         raise StudioError("页面选择了定时发布，本工具只支持立即发布，已停止。")
     # Some Studio builds remove the file input after upload. If kept, check it again.
     files = frame.locator("input[type=file]").evaluate_all(
         "els=>els.flatMap(el=>Array.from(el.files).filter(f=>f.type.startsWith('video/')).map(f=>f.name))"
     )
-    if files and files != [job["name"]]:
+    if files and files != [job.get("name")]:
         raise StudioError("页面视频与分配的视频不一致，未提交。")
     if files and job.get("size"):
         sizes = frame.locator("input[type=file]").evaluate_all(
@@ -396,6 +489,28 @@ def _prepare_post(page, frame, job, check, progress=None):
     editor = _editor(frame)
     if not editor or _normal(_text(editor)) != _normal(job["caption"]):
         raise StudioError("文案未通过最终核对，未提交。")
+
+
+def _prepare_post(page, frame, job, check, progress=None):
+    """Validate the editor without submitting anything, including in live diagnostics."""
+    post_btn = _wait(
+        page,
+        check,
+        lambda: _ready(frame),
+        180,
+        "发布按钮不可用，请检查 TikTok 的页面提示。",
+    )
+    post_btn.scroll_into_view_if_needed(timeout=6000)
+    was_blocked = _ensure_clickable(page, post_btn, check, progress)
+    if _guard_overlay(page, frame, check, progress) or was_blocked:
+        if hasattr(check, "reconfirm"):
+            check.reconfirm()
+        check()
+        if not _ready(frame) or not _enabled(post_btn):
+            raise PauseBatch("弹窗关闭后发布按钮已变化，未点击发布。")
+    _review_form(frame, job)
+    if _checking(frame):
+        raise PauseBatch("TikTok 又开始了发布前检查，未点击发布。请查看 Studio。")
     check()
     if _has_receipt(frame, job) or (
         frame != page.main_frame and _has_receipt(page, job)
@@ -417,40 +532,6 @@ NOTICES = (
     MODALS
     + ',[role="alert"],[role="status"],[class*="toast" i],[class*="notice" i],[data-e2e="upload-error"],.upload-text-container'
 )
-FACE_NOTICE = "TikTok 正在征求人脸和声音信息的使用授权"
-PROMPT = "TikTok 弹出了额外确认窗口"
-ISSUES = [
-    (
-        r"faces and voices|face and voice data|人脸.{0,10}声音|臉部.{0,10}聲音",
-        FACE_NOTICE,
-    ),
-    (
-        r"security check|verify (?:you|your identity)|complete the verification|captcha|安全验证|完成验证",
-        "TikTok 要求完成安全验证",
-    ),
-    (r"re.upload this file|重新上传此文件|重新上傳此檔案", "TikTok 要求重新上传文件"),
-    (r"copyright|music usage|版权|音乐使用", "TikTok 显示了音乐或版权提示"),
-    (
-        r"community guidelines|violat(?:ion|es)|社区自律公约|社区准则",
-        "TikTok 显示了社区规则提示",
-    ),
-    (
-        r"too many (?:requests|posts|uploads|attempts)|posting too (?:fast|frequently)|发布过于频繁|操作太频繁",
-        "TikTok 提示操作过于频繁",
-    ),
-    (
-        r"network error|connection failed|internet connection|网络错误|网络异常",
-        "TikTok 提示网络连接异常",
-    ),
-    (
-        r"couldn.t (?:post|upload)|unable to (?:post|upload)|failed to (?:post|upload)|(?:post|upload)(?:ing)? failed|can.t (?:post|upload)|发布失败|无法发布|上传失败",
-        "TikTok 提示发布或上传失败",
-    ),
-    (
-        r"something went wrong|try again later|出了点问题|稍后再试",
-        "TikTok 报错并提示稍后再试",
-    ),
-]
 
 
 def _studio_path(scope):
@@ -472,47 +553,107 @@ def _has_receipt(scope, job):
         """(nodes, contentList) => nodes.some(e =>
       e.getClientRects().length && getComputedStyle(e).visibility === 'visible' &&
       (!contentList || e.closest('[role=status],[role=alert],[class*=toast i],[class*=notice i]')) &&
-      !e.closest('[contenteditable],textarea,[role=textbox],[data-e2e*=caption],a,button,[role=row],tr'))""",
+      !e.closest('[contenteditable],textarea,[role=textbox],[data-e2e*=caption],a,button,[role=row],tr,[role=dialog],[role=alertdialog],[aria-modal=true],[class*=modal-content i],[class*=TUXModal]'))""",
         _studio_path(scope) in CONTENT_PATHS,
     )
 
 
-def _notice(scope):
-    # Reduce page text to predefined labels in memory. Neither raw messages
-    # nor the page, account data, video paths or cookies go into diagnostics.
-    items = scope.locator(NOTICES).evaluate_all(
-        """(els, modals) => els.filter(el => el.getClientRects().length &&
-          getComputedStyle(el).visibility === "visible" &&
-          !el.closest('[contenteditable],textarea,[role=textbox],[data-e2e*=caption]'))
-          .map(el => [el.matches(modals), (el.innerText || "").slice(0, 900)])""",
-        MODALS,
+def _notices(scopes):
+    """Find the outermost dialog, with alerts as a separate safety veto."""
+    dialogs, alerts = [], []
+    extra_warning = False
+    for scope in scopes:
+        items = scope.locator(NOTICES).evaluate_all(
+            """(els, modals) => {
+                const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+                const nodes = els.filter(e => visible(e) &&
+                    !e.closest('[contenteditable],textarea,[role=textbox],[data-e2e*=caption i],a,[role=row],tr'));
+                const roots = nodes.filter(e => e.matches(modals));
+                return nodes.filter(e => !roots.some(m => m !== e && m.contains(e)))
+                    .map(e=>[e.matches(modals), (e.innerText || '').slice(0,1400),
+                        !!e.querySelector('input,textarea,[contenteditable],iframe,[role=textbox]'),
+                        e.getAttribute('role') === 'alert']);
+            }""",
+            MODALS,
+        )
+        for modal, text, private, warning in items:
+            if modal:
+                dialogs.append((scope, text, private))
+            else:
+                alerts.append(text)
+                extra_warning = extra_warning or (warning and bool(text.strip()))
+    alert = prompts.reason(" ".join(alerts))
+    if not dialogs:
+        return alert, "", None
+    if len(dialogs) != 1:
+        return prompts.PROMPT, "", False
+    scope, text, private = dialogs[0]
+    hint = prompts.reason(text)
+    # A warning in a second scope must not authorize a confirmation elsewhere.
+    if alert and not hint:
+        hint = alert
+    if alert and alert != prompts.PENDING and hint == prompts.PENDING:
+        hint = alert
+    return (
+        hint or prompts.PROMPT,
+        ("" if private else text),
+        (False if alert or extra_warning else scope),
     )
-    dialog = any(m for m, _ in items)
-    texts = [text for _, text in items]
-    for pattern, hint in ISSUES:
-        if any(re.search(pattern, text, re.IGNORECASE) for text in texts):
-            return dialog, hint
-    return dialog, (PROMPT if dialog else "")
 
 
-def _plain_post_now(scope):
-    # Only a plain final confirmation. Never accept rights, warning,
-    # privacy changes or consent dialogs on behalf of the account holder.
-    buttons = scope.get_by_role(
-        "button", name=re.compile(r"^(Post now|立即发布)$", re.IGNORECASE)
-    )
+def _plain_post_now(scope, visibility=""):
+    if _studio_path(scope) not in UPLOAD_PATHS or visibility not in LABELS:
+        return None
+    # Scope by dialog, never by button label on the whole page. Pin the exact
+    # element so Playwright cannot resolve it to a replacement during a rerender.
+    buttons = scope.locator(MODALS).get_by_role("button", name=prompts.POST_BUTTON)
     if buttons.count() != 1 or not buttons.is_visible() or not _enabled(buttons):
         return None
-    text = buttons.evaluate(
-        """(e, modal) => e.closest(modal)?.innerText ?? ''""", MODALS
+    element = buttons.element_handle(timeout=700)
+    data = element.evaluate(
+        """(button, selector) => {
+            let modal = button.closest(selector);
+            if (!modal || !button.isConnected || button.tagName !== 'BUTTON') return;
+            while (modal.parentElement?.closest(selector)) modal=modal.parentElement.closest(selector);
+            if (modal.closest('[contenteditable],[role=textbox],[data-e2e*=caption i],[role=row],tr,a') ||
+                modal.querySelector('a,form,input,img,video,canvas,iframe,select,textarea,[contenteditable],[role=checkbox],[role=switch],[role=radio],[aria-describedby],[aria-labelledby],[role=button]:not(button)') ||
+                modal.hasAttribute('aria-describedby') || modal.hasAttribute('aria-labelledby') ||
+                modal.hasAttribute('aria-label') || modal.innerText.length>320) return;
+            const buttons = Array.from(modal.querySelectorAll('button'));
+            if (!buttons.includes(button) || buttons.some(b => !b.getClientRects().length ||
+                (b.getAttribute('aria-label') || b.innerText).trim()!==b.innerText.trim())) return;
+            const copy = modal.cloneNode(true);
+            copy.querySelectorAll('button').forEach(b=>b.replaceWith(' '));
+            // Insert boundaries between block elements without splitting words in spans.
+            copy.querySelectorAll('p,div,h1,h2,h3,h4,h5,strong,br').forEach(n=>n.after(' '));
+            return [copy.textContent, buttons.map(b=>b.innerText)];
+        }""",
+        MODALS,
     )
-    if not text or not re.fullmatch(
-        r"(?:(?:post (?:this )?(?:video|post)(?: now)?|are you sure you want to post (?:this )?(?:video|post)(?: now)?|确认发布这条视频|确认发布)[?.？]?\s*)?(?:(?:cancel|取消)\s*)?(?:post now|立即发布)(?:\s*(?:cancel|取消))?",
-        _normal(text),
-        re.IGNORECASE,
-    ):
-        return None
-    return buttons
+    if data and prompts.plain_confirmation(*data, visibility):
+        return element
+    element.dispose()
+    return None
+
+
+def _manual_message(hint):
+    if hint == prompts.FACE_NOTICE:
+        return (
+            hint
+            + "。请在 Chrome 中阅读并选择。Continue 表示同意，可能直接发布。不同意请选择 Go back。"
+        )
+    if hint in (prompts.RIGHTS, prompts.COPYRIGHT):
+        return (
+            hint
+            + "。请在 Chrome 核对使用权及提示原文。确认可能直接发布，请勿再点 Post。"
+        )
+    if hint == prompts.SECURITY:
+        return hint + "。请在 Chrome 中本人完成验证，工作台会继续查看回执。"
+    if hint == prompts.DRAFT:
+        return hint + "。请在 Chrome 核对原稿，工作台不会自动丢弃或重发。"
+    if hint == prompts.AUDIENCE:
+        return hint + "。请在 Chrome 核对，范围不符时停止批次。"
+    return hint + "。请在 Chrome 核对提示，处理后会自动查回执。请勿再次点击发布。"
 
 
 def _wait_for_receipt(
@@ -523,7 +664,8 @@ def _wait_for_receipt(
     last_hint = ""
     last_message = ""
     prompts_seen = set()
-    waiting_for_user = False
+    was_blocked = False
+    manual_seen = False
     while time.monotonic() < end:
         if page.is_closed():
             raise StudioError("发布窗口已关闭，无法确认提交结果。")
@@ -535,15 +677,23 @@ def _wait_for_receipt(
         scopes = [page]
         if frame != page.main_frame and not frame.is_detached() and _studio_path(frame):
             scopes.append(frame)
-        hint = ""
-        dialog = False
         try:
             for scope in scopes:
                 if _has_receipt(scope, job):
                     return "TikTok 网页已确认提交，请在 Studio 查看审核状态。"
-                modal, reason = _notice(scope)
-                dialog = dialog or modal
-                hint = hint or reason
+            hint, excerpt, target = _notices(scopes)
+            dialog = target is not None
+            if (
+                dialog
+                and path in UPLOAD_PATHS
+                and prompts.conflicting_audience(excerpt, job.get("visibility"))
+            ):
+                raise StudioError("弹窗中的可见范围与清单不一致，已停止自动确认。")
+            if clicked_now and dialog and hint == prompts.PROMPT:
+                # Some builds leave the button visible while the first request
+                # is in flight. Do not invite the creator to click it again.
+                dialog = False
+                hint = ""
             if path in CONTENT_PATHS:
                 hint = "已跳转到内容管理页，但未看到提交成功提示"
                 if after_redirect:
@@ -553,24 +703,57 @@ def _wait_for_receipt(
                     if verified:
                         return verified
                     end = min(end, time.monotonic() + 5)
-            elif not clicked_now and (not hint or hint == PROMPT):
-                now = next(
-                    (
-                        b
-                        for scope in scopes
-                        if _studio_path(scope) in UPLOAD_PATHS
-                        and (b := _plain_post_now(scope))
-                    ),
-                    None,
-                )
-                if now is not None:
+            elif (
+                target
+                and hint == prompts.PROMPT
+                and not clicked_now
+                and not manual_seen
+                and check is not None
+                and getattr(progress, "auto_confirm", True) is True
+                and job.get("visibility") in LABELS
+                and not frame.is_detached()
+            ):
+                candidate = _plain_post_now(target, job["visibility"])
+                if candidate is not None:
+                    candidate.dispose()
                     if check:
                         check()
-                    clicked_now = True
-                    now.click(timeout=4000)
-                    if progress:
-                        progress("已点击立即发布，正在等待 TikTok 回执")
-                    continue
+                    if _checking(frame):
+                        hint = prompts.PENDING
+                    else:
+                        # A normal confirmation may follow an extended wait.
+                        # Re-read the active identity, file, caption and audience.
+                        if check and hasattr(check, "reconfirm"):
+                            check.reconfirm()
+                        try:
+                            _review_form(frame, job)
+                        except StudioError as error:
+                            raise StudioError(
+                                "二次确认时表单与清单不一致，已停止自动确认。"
+                            ) from error
+                        current, _, active = _notices(scopes)
+                        if (
+                            current != prompts.PROMPT
+                            or active is not target
+                            or _checking(frame)
+                        ):
+                            page.wait_for_timeout(150)
+                            continue
+                        now = _plain_post_now(target, job["visibility"])
+                        if now is None:
+                            continue
+                        if check:
+                            check()
+                        clicked_now = True
+                        last_hint = ""
+                        now.click(timeout=4000)
+                        _inform(
+                            progress,
+                            "已按清单自动确认发布，正在等待 TikTok 回执。",
+                            "auto",
+                        )
+                        last_message = ""
+                        continue
         except PlaywrightError as exc:
             # Transient reads during navigation can be retried. Clicks cannot.
             if "Execution context was destroyed" not in str(
@@ -579,33 +762,52 @@ def _wait_for_receipt(
                 raise
             page.wait_for_timeout(200)
             continue
+
+        pending = hint == prompts.PENDING
+        blocked = dialog or pending
         if hint:
             last_hint = hint
-            if dialog and hint not in prompts_seen:
-                prompts_seen.add(hint)
+        if blocked and hint not in prompts_seen:
+            prompts_seen.add(hint)
+            if seconds >= 90:
+                extension = prompts.CHECK_SECONDS if pending else prompts.HUMAN_SECONDS
+                end = max(end, time.monotonic() + extension)
+            if not pending:
                 page.bring_to_front()
-                if seconds >= 90:
-                    end = max(
-                        end, time.monotonic() + (900 if hint == FACE_NOTICE else 180)
-                    )
-            if hint == FACE_NOTICE:
-                message = (
-                    hint
-                    + "。请在 Chrome 中阅读并选择。Continue 表示同意，可能直接发布。不同意请选择 Go back。"
-                )
-            elif dialog:
-                message = hint + "，请在 Chrome 中查看并处理提示，请勿重复发布。"
-            else:
-                message = hint + "，正在等待提交回执。"
-        else:
-            message = "正在等待 TikTok 回执，请勿再次点击发布。"
-        if waiting_for_user and not dialog:
+        if was_blocked and not blocked:
             end = min(end, time.monotonic() + seconds)
-        waiting_for_user = dialog
-        if progress and last_message != message:
-            progress(message)
-            last_message = message
-        if dialog and check and path in UPLOAD_PATHS:
+        was_blocked = blocked
+        if pending:
+            message = hint + "。正在自动等待，不会跳过检查或点击「仍然发布」。"
+            mode = "wait"
+        elif dialog:
+            manual_seen = True
+            message = _manual_message(hint)
+            if (
+                hint == prompts.PROMPT
+                and target
+                and getattr(progress, "auto_confirm", True) is False
+            ):
+                message = "本批次关闭了自动确认。请在 Chrome 阅读弹窗，处理后会自动查回执。请勿再次点击发布。"
+            mode = "manual"
+        else:
+            message = (
+                hint + "，正在等待提交回执。"
+                if hint
+                else "正在等待 TikTok 回执，请勿再次点击发布。"
+            )
+            mode = ""
+        message_key = (
+            message,
+            prompts.preview(excerpt, hint) if mode == "manual" else "",
+        )
+        if progress and last_message != message_key:
+            if mode:
+                _inform(progress, message, mode, end, text=excerpt, hint=hint)
+            else:
+                progress(message)
+            last_message = message_key
+        if blocked and check and path in UPLOAD_PATHS:
             check()
         # "Video published" can disappear almost immediately on navigation.
         page.wait_for_timeout(120 if path in UPLOAD_PATHS else 400)

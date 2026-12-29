@@ -65,13 +65,16 @@ async function demoRun(model, ids, display) {
   for (const j of items) {
     if (model.stopping) break;
     model.active = j.id;
-    for (const [status, msg] of [
+    for (const [status, msg, mode] of [
       ["working", "模拟核对账号"],
       ["working", "模拟上传视频"],
+      ["working", "模拟等待音乐和内容检查", "wait"],
+      ["committed", "模拟核对设置并确认常规发布弹窗", "auto"],
       ["committed", "模拟接收回执"],
     ]) {
       j.status = status;
       model.message = msg;
+      model.prompt = mode ? { mode } : null;
       model.stageTime = Date.now() / 1000;
       display();
       await new Promise((resolve) => setTimeout(resolve, 520));
@@ -89,6 +92,7 @@ async function demoRun(model, ids, display) {
   model.active = "";
   model.busy = "";
   model.message = "";
+  model.prompt = null;
   model.stopping = false;
   display();
 }
